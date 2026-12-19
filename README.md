@@ -101,3 +101,14 @@ Database-backed tests create and drop a uniquely named temporary PostgreSQL sche
 - Invitation links must be delivered to the intended user through a trusted channel. The app does not send email.
 - Request counters and login throttling are process-local. For multi-replica deployments, use a shared rate-limit store and an external metrics backend. PostgreSQL notifications are used to propagate project events between app instances.
 - Password recovery, email verification, OAuth, and external email notification delivery are not included. In-app notifications are stored in PostgreSQL.
+
+## Deploy to Render
+
+The root `render.yaml` is a Render Blueprint for the Docker web service. To deploy:
+
+1. In Render, connect the private `Krishna0600/task-manager-go-fullstack` GitHub repository and create a Blueprint from its `main` branch.
+2. When prompted, set the `DATABASE_URL` secret to a PostgreSQL connection string from an external Neon database. Use Neon's **direct, non-pooled** connection string: the app uses PostgreSQL `LISTEN`/`NOTIFY` for live project updates, which is not supported by PgBouncer transaction pooling. Keep this secret in Render, not in Git or this file. Do not provision Render's free PostgreSQL database for persistent project data; its free database expires after 30 days.
+3. Wait for the service to deploy and pass the `/readyz` health check, then open its Render URL and create an account. Invite links use the browser's current site origin, so links generated behind Render's HTTPS endpoint use the HTTPS Render URL; the server does not trust forwarded host headers.
+4. For troubleshooting, open the service's **Logs** in the Render dashboard. To deploy the latest `main` commit again, use **Manual Deploy** → **Deploy latest commit** (or push a new commit to trigger an automatic deploy).
+
+Render's free web service spins down after a period without inbound traffic and has a cold start when it wakes; it is not suitable for production-grade uptime. Neon may also scale an idle database compute to zero. Test the first request and live-update listener reconnect after both services wake. The app retries its PostgreSQL notification listener, but a database cold start can delay readiness or the first database-backed request.
