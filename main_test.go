@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -107,8 +108,8 @@ func TestDatabaseMigrationsAreIdempotent(t *testing.T) {
 	if err := database.QueryRow(context.Background(), `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrationCount); err != nil {
 		t.Fatalf("failed to count migrations: %v", err)
 	}
-	if migrationCount != 5 {
-		t.Fatalf("expected 5 recorded migrations, got %d", migrationCount)
+	if migrationCount != 7 {
+		t.Fatalf("expected 7 recorded migrations, got %d", migrationCount)
 	}
 }
 
@@ -854,6 +855,228 @@ func TestTaskAssignmentRequiresProjectMembershipAndCanBeCleared(t *testing.T) {
 	}
 	if unread != 2 {
 		t.Fatalf("expected assignment notifications for create and reassign, got %d", unread)
+	}
+}
+
+func TestProjectTaskCreatorAndAssigneePermissions(t *testing.T) {
+	setupTestDatabase(t)
+	var projectID int64
+	if err := database.QueryRow(context.Background(), `SELECT id FROM projects WHERE owner_id = $1`, testUserID).Scan(&projectID); err != nil {
+		t.Fatalf("failed to load test project: %v", err)
+	}
+	var assigneeID, otherMemberID int64
+	for _, member := range []struct {
+		email string
+		name  string
+		id    *int64
+	}{
+		{email: "task-assignee@example.com", name: "Task Assignee", id: &assigneeID},
+		{email: "other-member@example.com", name: "Other Member", id: &otherMemberID},
+	} {
+		if err := database.QueryRow(context.Background(), `
+			INSERT INTO users (email, password_hash, display_name)
+			VALUES ($1, 'test-hash', $2) RETURNING id`, member.email, member.name).Scan(member.id); err != nil {
+			t.Fatalf("failed to create project member: %v", err)
+		}
+		if _, err := database.Exec(context.Background(), `
+			INSERT INTO project_members (project_id, user_id, role) VALUES ($1, $2, 'editor')`, projectID, *member.id); err != nil {
+			t.Fatalf("failed to add project member: %v", err)
+		}
+	}
+
+	taskPath := fmt.Sprintf("/api/projects/%d/tasks", projectID)
+	createResponse := httptest.NewRecorder()
+	apiHandler(createResponse, userTestRequest(http.MethodPost, taskPath,
+		`{"title":"Initial task"}`, authenticatedUser{ID: testUserID}))
+	if createResponse.Code != http.StatusCreated {
+		t.Fatalf("expected task creation, got %d: %s", createResponse.Code, createResponse.Body)
+	}
+	var task Task
+	if err := json.NewDecoder(createResponse.Body).Decode(&task); err != nil {
+		t.Fatalf("failed to decode task: %v", err)
+	}
+	taskItemPath := fmt.Sprintf("%s/%d", taskPath, task.ID)
+
+	creatorEdit := httptest.NewRecorder()
+	apiHandler(creatorEdit, userTestRequest(http.MethodPut, taskItemPath,
+		fmt.Sprintf(`{"title":"Creator edit","description":"Updated details","assigned_to":%d}`, assigneeID),
+		authenticatedUser{ID: testUserID}))
+	if creatorEdit.Code != http.StatusOK {
+		t.Fatalf("expected creator edit and assignment to succeed, got %d: %s", creatorEdit.Code, creatorEdit.Body)
+	}
+	if err := json.NewDecoder(creatorEdit.Body).Decode(&task); err != nil {
+		t.Fatalf("failed to decode creator edit: %v", err)
+	}
+	if task.Title != "Creator edit" || task.Description != "Updated details" || task.AssignedTo == nil || *task.AssignedTo != assigneeID {
+		t.Fatalf("creator edit did not update task details and assignment: %+v", task)
+	}
+
+	assigneeStatus := httptest.NewRecorder()
+	apiHandler(assigneeStatus, userTestRequest(http.MethodPut, taskItemPath,
+		`{"status":"in_progress"}`, authenticatedUser{ID: assigneeID}))
+	if assigneeStatus.Code != http.StatusOK {
+		t.Fatalf("expected assigned member to change status, got %d: %s", assigneeStatus.Code, assigneeStatus.Body)
+	}
+	if err := json.NewDecoder(assigneeStatus.Body).Decode(&task); err != nil {
+		t.Fatalf("failed to decode assignee status update: %v", err)
+	}
+	if task.Status != "in_progress" || task.Title != "Creator edit" || task.Description != "Updated details" ||
+		task.AssignedTo == nil || *task.AssignedTo != assigneeID || task.WorkerID == nil || *task.WorkerID != assigneeID {
+		t.Fatalf("assignee status update changed task details or lost attribution: %+v", task)
+	}
+
+	for _, body := range []string{
+		`{"status":"done"}`,
+		`{"title":"Unauthorized edit"}`,
+		`{"assigned_to":null}`,
+	} {
+		response := httptest.NewRecorder()
+		apiHandler(response, userTestRequest(http.MethodPut, taskItemPath, body, authenticatedUser{ID: otherMemberID}))
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("expected non-assignee rejection for %s, got %d: %s", body, response.Code, response.Body)
+		}
+	}
+	for _, body := range []string{`{"title":"Unauthorized edit"}`, `{"assigned_to":null}`} {
+		response := httptest.NewRecorder()
+		apiHandler(response, userTestRequest(http.MethodPut, taskItemPath, body, authenticatedUser{ID: assigneeID}))
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("expected assignee detail/assignment rejection for %s, got %d: %s", body, response.Code, response.Body)
+		}
+	}
+
+	unauthorizedDelete := httptest.NewRecorder()
+	apiHandler(unauthorizedDelete, userTestRequest(http.MethodDelete, taskItemPath, "", authenticatedUser{ID: assigneeID}))
+	if unauthorizedDelete.Code != http.StatusForbidden {
+		t.Fatalf("expected assignee delete rejection, got %d: %s", unauthorizedDelete.Code, unauthorizedDelete.Body)
+	}
+	creatorDelete := httptest.NewRecorder()
+	apiHandler(creatorDelete, userTestRequest(http.MethodDelete, taskItemPath, "", authenticatedUser{ID: testUserID}))
+	if creatorDelete.Code != http.StatusNoContent {
+		t.Fatalf("expected creator delete, got %d: %s", creatorDelete.Code, creatorDelete.Body)
+	}
+	unauthorizedRestore := httptest.NewRecorder()
+	apiHandler(unauthorizedRestore, userTestRequest(http.MethodPost, taskItemPath+"/restore", `{}`, authenticatedUser{ID: assigneeID}))
+	if unauthorizedRestore.Code != http.StatusForbidden {
+		t.Fatalf("expected assignee restore rejection, got %d: %s", unauthorizedRestore.Code, unauthorizedRestore.Body)
+	}
+	creatorRestore := httptest.NewRecorder()
+	apiHandler(creatorRestore, userTestRequest(http.MethodPost, taskItemPath+"/restore", `{}`, authenticatedUser{ID: testUserID}))
+	if creatorRestore.Code != http.StatusOK {
+		t.Fatalf("expected creator restore, got %d: %s", creatorRestore.Code, creatorRestore.Body)
+	}
+}
+
+func TestTaskLifecycleAttributionLockingAndOwnerReopen(t *testing.T) {
+	setupTestDatabase(t)
+	var projectID int64
+	if err := database.QueryRow(context.Background(), `SELECT id FROM projects WHERE owner_id = $1`, testUserID).Scan(&projectID); err != nil {
+		t.Fatalf("failed to load test project: %v", err)
+	}
+	var editorID int64
+	if err := database.QueryRow(context.Background(), `
+		INSERT INTO users (email, password_hash, display_name)
+		VALUES ('lifecycle-editor@example.com', 'test-hash', 'Lifecycle Editor') RETURNING id`).Scan(&editorID); err != nil {
+		t.Fatalf("failed to create project editor: %v", err)
+	}
+	if _, err := database.Exec(context.Background(), `
+		INSERT INTO project_members (project_id, user_id, role) VALUES ($1, $2, 'editor')`, projectID, editorID); err != nil {
+		t.Fatalf("failed to add project editor: %v", err)
+	}
+
+	taskPath := fmt.Sprintf("/api/projects/%d/tasks", projectID)
+	createResponse := httptest.NewRecorder()
+	apiHandler(createResponse, userTestRequest(http.MethodPost, taskPath,
+		fmt.Sprintf(`{"title":"Optional fields","assigned_to":%d}`, editorID), authenticatedUser{ID: testUserID}))
+	if createResponse.Code != http.StatusCreated {
+		t.Fatalf("expected task creation without priority/due date, got %d: %s", createResponse.Code, createResponse.Body)
+	}
+	var task Task
+	if err := json.NewDecoder(createResponse.Body).Decode(&task); err != nil {
+		t.Fatalf("failed to decode task: %v", err)
+	}
+	if task.Priority != "normal" || task.DueAt != nil || task.CreatedBy == nil || *task.CreatedBy != testUserID || task.CreatorName != "Test User" {
+		t.Fatalf("unexpected optional-field defaults or creator attribution: %+v", task)
+	}
+
+	taskItemPath := fmt.Sprintf("%s/%d", taskPath, task.ID)
+	progressResponse := httptest.NewRecorder()
+	apiHandler(progressResponse, userTestRequest(http.MethodPut, taskItemPath,
+		`{"status":"in_progress"}`, authenticatedUser{ID: editorID}))
+	if progressResponse.Code != http.StatusOK {
+		t.Fatalf("expected editor status change, got %d: %s", http.StatusOK, progressResponse.Body)
+	}
+	if err := json.NewDecoder(progressResponse.Body).Decode(&task); err != nil {
+		t.Fatalf("failed to decode in-progress task: %v", err)
+	}
+	if task.WorkerID == nil || *task.WorkerID != editorID || task.WorkerName != "Lifecycle Editor" {
+		t.Fatalf("expected moving editor to be attributed as worker: %+v", task)
+	}
+
+	completeResponse := httptest.NewRecorder()
+	apiHandler(completeResponse, userTestRequest(http.MethodPut, taskItemPath,
+		`{"status":"done"}`, authenticatedUser{ID: editorID}))
+	if completeResponse.Code != http.StatusOK {
+		t.Fatalf("expected task completion, got %d: %s", completeResponse.Code, completeResponse.Body)
+	}
+	if err := json.NewDecoder(completeResponse.Body).Decode(&task); err != nil {
+		t.Fatalf("failed to decode completed task: %v", err)
+	}
+	if task.CompletedBy == nil || *task.CompletedBy != editorID || task.CompleterName != "Lifecycle Editor" || task.CompletedAt == nil || task.CompletedAt.IsZero() {
+		t.Fatalf("expected completer and completion timestamp: %+v", task)
+	}
+
+	for _, body := range []string{`{"title":"Changed"}`, `{"status":"todo"}`, `{"priority":"urgent","assigned_to":null}`} {
+		response := httptest.NewRecorder()
+		apiHandler(response, userTestRequest(http.MethodPut, taskItemPath, body, authenticatedUser{ID: editorID}))
+		if response.Code != http.StatusConflict {
+			t.Fatalf("expected completed-task edit to be locked for %s, got %d: %s", body, response.Code, response.Body)
+		}
+	}
+
+	commentResponse := httptest.NewRecorder()
+	apiHandler(commentResponse, userTestRequest(http.MethodPost, taskItemPath+"/comments",
+		`{"body":"Still discussable"}`, authenticatedUser{ID: editorID}))
+	if commentResponse.Code != http.StatusCreated {
+		t.Fatalf("expected comments to remain available on completed task, got %d: %s", commentResponse.Code, commentResponse.Body)
+	}
+
+	reopenPath := taskItemPath + "/reopen"
+	nonOwnerResponse := httptest.NewRecorder()
+	apiHandler(nonOwnerResponse, userTestRequest(http.MethodPost, reopenPath, `{}`, authenticatedUser{ID: editorID}))
+	if nonOwnerResponse.Code != http.StatusForbidden {
+		t.Fatalf("expected non-owner reopen to be forbidden, got %d: %s", nonOwnerResponse.Code, nonOwnerResponse.Body)
+	}
+	ownerResponse := httptest.NewRecorder()
+	apiHandler(ownerResponse, userTestRequest(http.MethodPost, reopenPath, `{}`, authenticatedUser{ID: testUserID}))
+	if ownerResponse.Code != http.StatusOK {
+		t.Fatalf("expected owner reopen, got %d: %s", http.StatusOK, ownerResponse.Body)
+	}
+	var reopenedStatus string
+	var completedBy *int64
+	var completedAt *time.Time
+	if err := database.QueryRow(context.Background(), `
+		SELECT status, completed_by, completed_at FROM tasks WHERE id = $1`, task.ID).
+		Scan(&reopenedStatus, &completedBy, &completedAt); err != nil {
+		t.Fatalf("failed to verify reopened task: %v", err)
+	}
+	if reopenedStatus != "todo" || completedBy != nil || completedAt != nil {
+		t.Fatalf("reopen did not clear current completion state: status=%q completer=%v completed_at=%v", reopenedStatus, completedBy, completedAt)
+	}
+	var reopenAuditCount int
+	if err := database.QueryRow(context.Background(), `
+		SELECT COUNT(*) FROM audit_events
+		WHERE project_id = $1 AND entity_type = 'task' AND entity_id = $2 AND actor_id = $3 AND action = 'reopened'`,
+		projectID, task.ID, testUserID).Scan(&reopenAuditCount); err != nil {
+		t.Fatalf("failed to verify reopen audit history: %v", err)
+	}
+	if reopenAuditCount != 1 {
+		t.Fatalf("expected one owner reopen audit event, got %d", reopenAuditCount)
+	}
+	editableResponse := httptest.NewRecorder()
+	apiHandler(editableResponse, userTestRequest(http.MethodPut, taskItemPath,
+		`{"title":"Editable again"}`, authenticatedUser{ID: testUserID}))
+	if editableResponse.Code != http.StatusOK {
+		t.Fatalf("expected reopened task to be editable, got %d: %s", editableResponse.Code, editableResponse.Body)
 	}
 }
 

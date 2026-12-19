@@ -27,19 +27,26 @@ type HealthResponse struct {
 	Message string `json:"message"`
 }
 type Task struct {
-	ID           int        `json:"id"`
-	Title        string     `json:"title"`
-	Description  string     `json:"description"`
-	Status       string     `json:"status"`
-	Priority     string     `json:"priority"`
-	DueAt        *time.Time `json:"due_at"`
-	Tags         []string   `json:"tags"`
-	Position     int64      `json:"position"`
-	AssignedTo   *int64     `json:"assigned_to"`
-	AssigneeName string     `json:"assignee_name"`
-	Completed    bool       `json:"completed"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+	ID            int        `json:"id"`
+	Title         string     `json:"title"`
+	Description   string     `json:"description"`
+	Status        string     `json:"status"`
+	Priority      string     `json:"priority"`
+	DueAt         *time.Time `json:"due_at"`
+	Tags          []string   `json:"tags"`
+	Position      int64      `json:"position"`
+	AssignedTo    *int64     `json:"assigned_to"`
+	AssigneeName  string     `json:"assignee_name"`
+	CreatedBy     *int64     `json:"created_by"`
+	CreatorName   string     `json:"creator_name"`
+	WorkerID      *int64     `json:"worker_id"`
+	WorkerName    string     `json:"worker_name"`
+	CompletedBy   *int64     `json:"completed_by"`
+	CompleterName string     `json:"completer_name"`
+	CompletedAt   *time.Time `json:"completed_at"`
+	Completed     bool       `json:"completed"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 type TaskPage struct {
 	Items           []Task `json:"items"`
@@ -237,8 +244,14 @@ func tasksHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		query := `SELECT tasks.id, tasks.title, tasks.description, tasks.status, tasks.priority, tasks.due_at,
 			tasks.tags, tasks.completed, tasks.position, tasks.created_at, tasks.updated_at,
-			tasks.assigned_to, COALESCE(users.display_name, '')
-			FROM tasks LEFT JOIN users ON users.id = tasks.assigned_to` +
+			tasks.assigned_to, COALESCE(assignee.display_name, ''), tasks.created_by, COALESCE(creator.display_name, ''),
+			tasks.worker_id, COALESCE(worker.display_name, ''), tasks.completed_by, COALESCE(completer.display_name, ''),
+			tasks.completed_at
+			FROM tasks
+			LEFT JOIN users assignee ON assignee.id = tasks.assigned_to
+			LEFT JOIN users creator ON creator.id = tasks.created_by
+			LEFT JOIN users worker ON worker.id = tasks.worker_id
+			LEFT JOIN users completer ON completer.id = tasks.completed_by` +
 			where + " ORDER BY " + orderBy + fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
 		pagedArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
 		rows, err := database.Query(r.Context(), query, pagedArgs...)
@@ -250,7 +263,10 @@ func tasksHandler(w http.ResponseWriter, r *http.Request) {
 		result := make([]Task, 0, pageSize)
 		for rows.Next() {
 			var task Task
-			if err := rows.Scan(&task.ID, &task.Title, &task.Description, &task.Status, &task.Priority, &task.DueAt, &task.Tags, &task.Completed, &task.Position, &task.CreatedAt, &task.UpdatedAt, &task.AssignedTo, &task.AssigneeName); err != nil {
+			if err := rows.Scan(&task.ID, &task.Title, &task.Description, &task.Status, &task.Priority, &task.DueAt,
+				&task.Tags, &task.Completed, &task.Position, &task.CreatedAt, &task.UpdatedAt, &task.AssignedTo,
+				&task.AssigneeName, &task.CreatedBy, &task.CreatorName, &task.WorkerID, &task.WorkerName,
+				&task.CompletedBy, &task.CompleterName, &task.CompletedAt); err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to read task")
 				return
 			}
@@ -302,6 +318,16 @@ func tasksHandler(w http.ResponseWriter, r *http.Request) {
 			priority = "normal"
 		}
 		completed := status == "done"
+		var workerID, completedBy *int64
+		var completedAt *time.Time
+		if status == "in_progress" {
+			workerID = &user.ID
+		}
+		if completed {
+			completedBy = &user.ID
+			now := time.Now().UTC()
+			completedAt = &now
+		}
 		var task Task
 		tx, err := database.Begin(r.Context())
 		if err != nil {
@@ -310,11 +336,15 @@ func tasksHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		defer tx.Rollback(r.Context())
 		err = tx.QueryRow(r.Context(), `
-			INSERT INTO tasks (title, description, status, priority, due_at, tags, completed, project_id, created_by, assigned_to)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-			RETURNING id, title, description, status, priority, due_at, tags, completed, id, created_at, updated_at, assigned_to`,
+			INSERT INTO tasks (title, description, status, priority, due_at, tags, completed, project_id, created_by, assigned_to, worker_id, completed_by, completed_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			RETURNING id, title, description, status, priority, due_at, tags, completed, id, created_at, updated_at,
+				assigned_to, created_by, worker_id, completed_by, completed_at`,
 			title, description, status, priority, dueAt, tags, completed, projectID, user.ID, request.AssignedTo,
-		).Scan(&task.ID, &task.Title, &task.Description, &task.Status, &task.Priority, &task.DueAt, &task.Tags, &task.Completed, &task.Position, &task.CreatedAt, &task.UpdatedAt, &task.AssignedTo)
+			workerID, completedBy, completedAt,
+		).Scan(&task.ID, &task.Title, &task.Description, &task.Status, &task.Priority, &task.DueAt, &task.Tags,
+			&task.Completed, &task.Position, &task.CreatedAt, &task.UpdatedAt, &task.AssignedTo, &task.CreatedBy,
+			&task.WorkerID, &task.CompletedBy, &task.CompletedAt)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to create task")
 			return
@@ -332,6 +362,9 @@ func tasksHandler(w http.ResponseWriter, r *http.Request) {
 		if task.AssignedTo != nil {
 			_ = database.QueryRow(r.Context(), `SELECT display_name FROM users WHERE id = $1`, *task.AssignedTo).Scan(&task.AssigneeName)
 		}
+		task.CreatorName = taskName(r.Context(), task.CreatedBy)
+		task.WorkerName = taskName(r.Context(), task.WorkerID)
+		task.CompleterName = taskName(r.Context(), task.CompletedBy)
 		writeJSON(w, http.StatusCreated, task)
 		recordAuditEvent(r.Context(), projectID, user.ID, "task", int64(task.ID), "created", map[string]string{"title": task.Title})
 	default:
@@ -452,35 +485,42 @@ func taskByIDHandler(w http.ResponseWriter, r *http.Request) {
 			value := *request.Status == "done"
 			completed = &value
 		}
-		var previousAssignee *int64
-		var assignmentTx pgx.Tx
-		queryTask := func(ctx context.Context, query string, args ...any) pgx.Row {
-			return database.QueryRow(ctx, query, args...)
+		tx, err := database.Begin(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to update task")
+			return
 		}
-		if assignmentChanged {
-			assignmentTx, err = database.Begin(r.Context())
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to update task")
-				return
-			}
-			defer assignmentTx.Rollback(r.Context())
-			queryTask = assignmentTx.QueryRow
-			err = assignmentTx.QueryRow(r.Context(), `
-				SELECT assigned_to FROM tasks
-				WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL
-				FOR UPDATE`,
-				taskID, projectID).Scan(&previousAssignee)
-			if errors.Is(err, pgx.ErrNoRows) {
-				writeError(w, http.StatusNotFound, "task not found")
-				return
-			}
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to load task")
-				return
-			}
+		defer tx.Rollback(r.Context())
+		var currentStatus string
+		var previousAssignee *int64
+		var taskCreator *int64
+		err = tx.QueryRow(r.Context(), `
+			SELECT status, assigned_to, created_by FROM tasks
+			WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL
+			FOR UPDATE`, taskID, projectID).Scan(&currentStatus, &previousAssignee, &taskCreator)
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "task not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load task")
+			return
+		}
+		isCreator := taskCreator != nil && *taskCreator == user.ID
+		isAssignee := previousAssignee != nil && *previousAssignee == user.ID
+		hasDetailsChange := request.Title != nil || request.Description != nil || request.Priority != nil ||
+			request.DueAt != nil || request.Tags != nil || assignmentChanged
+		hasStatusChange := request.Status != nil || request.Completed != nil
+		if currentStatus == "done" {
+			writeError(w, http.StatusConflict, "completed tasks are locked; the project owner must reopen the task first")
+			return
+		}
+		if !isCreator && (hasDetailsChange || !isAssignee || !hasStatusChange) {
+			writeError(w, http.StatusForbidden, "only the task creator can edit task details or assignment; assignees may change status")
+			return
 		}
 		var task Task
-		err = queryTask(r.Context(), `
+		err = tx.QueryRow(r.Context(), `
 			UPDATE tasks
 			SET title = COALESCE($1, title),
 			    description = COALESCE($2, description),
@@ -490,12 +530,23 @@ func taskByIDHandler(w http.ResponseWriter, r *http.Request) {
 			    tags = COALESCE($8, tags),
 			    completed = COALESCE($4, completed),
 			    assigned_to = CASE WHEN $11::BOOLEAN THEN $12::BIGINT ELSE assigned_to END,
+			    worker_id = CASE
+			        WHEN COALESCE($3, CASE WHEN $4::BOOLEAN IS TRUE THEN 'done' WHEN $4::BOOLEAN IS FALSE THEN 'todo' ELSE status END) = 'in_progress'
+			             AND status <> 'in_progress' THEN $13
+			        WHEN COALESCE($3, CASE WHEN $4::BOOLEAN IS TRUE THEN 'done' WHEN $4::BOOLEAN IS FALSE THEN 'todo' ELSE status END) = 'todo' THEN NULL
+			        ELSE worker_id
+			    END,
+			    completed_by = CASE WHEN COALESCE($3, CASE WHEN $4::BOOLEAN IS TRUE THEN 'done' WHEN $4::BOOLEAN IS FALSE THEN 'todo' ELSE status END) = 'done' THEN $13 ELSE NULL END,
+			    completed_at = CASE WHEN COALESCE($3, CASE WHEN $4::BOOLEAN IS TRUE THEN 'done' WHEN $4::BOOLEAN IS FALSE THEN 'todo' ELSE status END) = 'done' THEN NOW() ELSE NULL END,
 			    updated_at = NOW()
 			WHERE id = $9 AND project_id = $10 AND deleted_at IS NULL
-			RETURNING id, title, description, status, priority, due_at, tags, completed, position, created_at, updated_at, assigned_to`,
+			RETURNING id, title, description, status, priority, due_at, tags, completed, position, created_at, updated_at,
+				assigned_to, created_by, worker_id, completed_by, completed_at`,
 			request.Title, description, request.Status, completed, request.Priority,
-			nilIfNoDueAt(request.DueAt), dueAtValue, tags, taskID, projectID, assignmentChanged, assigneeID,
-		).Scan(&task.ID, &task.Title, &task.Description, &task.Status, &task.Priority, &task.DueAt, &task.Tags, &task.Completed, &task.Position, &task.CreatedAt, &task.UpdatedAt, &task.AssignedTo)
+			nilIfNoDueAt(request.DueAt), dueAtValue, tags, taskID, projectID, assignmentChanged, assigneeID, user.ID,
+		).Scan(&task.ID, &task.Title, &task.Description, &task.Status, &task.Priority, &task.DueAt, &task.Tags,
+			&task.Completed, &task.Position, &task.CreatedAt, &task.UpdatedAt, &task.AssignedTo, &task.CreatedBy,
+			&task.WorkerID, &task.CompletedBy, &task.CompletedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "task not found")
 			return
@@ -507,34 +558,62 @@ func taskByIDHandler(w http.ResponseWriter, r *http.Request) {
 		assignmentChangedToMember := assignmentChanged && task.AssignedTo != nil &&
 			(previousAssignee == nil || *previousAssignee != *task.AssignedTo)
 		if assignmentChangedToMember {
-			if err := insertTaskAssignmentNotification(r.Context(), assignmentTx, projectID, int64(task.ID), user.ID, *task.AssignedTo); err != nil {
+			if err := insertTaskAssignmentNotification(r.Context(), tx, projectID, int64(task.ID), user.ID, *task.AssignedTo); err != nil {
 				writeError(w, http.StatusInternalServerError, "failed to update task")
 				return
 			}
 		}
-		if assignmentTx != nil {
-			if err := assignmentTx.Commit(r.Context()); err != nil {
-				writeError(w, http.StatusInternalServerError, "failed to update task")
-				return
-			}
+		if err := tx.Commit(r.Context()); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to update task")
+			return
 		}
 		if task.AssignedTo != nil {
 			_ = database.QueryRow(r.Context(), `SELECT display_name FROM users WHERE id = $1`, *task.AssignedTo).Scan(&task.AssigneeName)
 		}
+		task.CreatorName = taskName(r.Context(), task.CreatedBy)
+		task.WorkerName = taskName(r.Context(), task.WorkerID)
+		task.CompleterName = taskName(r.Context(), task.CompletedBy)
 		writeJSON(w, http.StatusOK, task)
-		recordAuditEvent(r.Context(), projectID, user.ID, "task", int64(task.ID), "updated", map[string]any{"status": task.Status, "priority": task.Priority})
+		action := "updated"
+		if task.Status == "done" {
+			action = "completed"
+		}
+		recordAuditEvent(r.Context(), projectID, user.ID, "task", int64(task.ID), action, map[string]any{"status": task.Status, "priority": task.Priority})
 	case http.MethodDelete:
 		if !canWriteProject(r) {
 			writeError(w, http.StatusForbidden, "project is read-only")
 			return
 		}
-		result, err := database.Exec(r.Context(), `UPDATE tasks SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL`, taskID, projectID)
+		tx, err := database.Begin(r.Context())
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to delete task")
 			return
 		}
-		if result.RowsAffected() == 0 {
+		defer tx.Rollback(r.Context())
+		var taskCreator *int64
+		err = tx.QueryRow(r.Context(), `
+			SELECT created_by FROM tasks
+			WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL
+			FOR UPDATE`, taskID, projectID).Scan(&taskCreator)
+		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "task not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load task")
+			return
+		}
+		if taskCreator == nil || *taskCreator != user.ID {
+			writeError(w, http.StatusForbidden, "only the task creator can delete this task")
+			return
+		}
+		_, err = tx.Exec(r.Context(), `UPDATE tasks SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL`, taskID, projectID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to delete task")
+			return
+		}
+		if err := tx.Commit(r.Context()); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to delete task")
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -593,6 +672,15 @@ func nilIfNoDueAt(value *string) any {
 		return nil
 	}
 	return true
+}
+
+func taskName(ctx context.Context, userID *int64) string {
+	if userID == nil {
+		return ""
+	}
+	var name string
+	_ = database.QueryRow(ctx, `SELECT display_name FROM users WHERE id = $1`, *userID).Scan(&name)
+	return name
 }
 
 func recordAuditEvent(ctx context.Context, projectID, actorID int64, entityType string, entityID int64, action string, details any) {

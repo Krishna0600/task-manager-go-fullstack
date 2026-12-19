@@ -19,10 +19,10 @@ const state = {
   activeProject: null,
   members: [],
   commentsByTask: {},
+  chatMessages: [],
   expandedTaskId: null,
   notifications: [],
   unreadNotifications: 0,
-  draggedTaskId: null,
   eventSource: null,
   inviteToken: new URLSearchParams(window.location.search).get("invite")
 };
@@ -54,6 +54,7 @@ const elements = {
   accountName: document.querySelector("#account-name"),
   logout: document.querySelector("#logout-button"),
   stats: document.querySelector(".stats-grid"),
+  projectLayout: document.querySelector("#project-layout"),
   workspace: document.querySelector(".workspace"),
   projectToolbar: document.querySelector("#project-toolbar"),
   projectSelect: document.querySelector("#project-select"),
@@ -65,6 +66,19 @@ const elements = {
   inviteEmail: document.querySelector("#invite-email"),
   inviteRole: document.querySelector("#invite-role"),
   inviteResult: document.querySelector("#invite-result"),
+  inviteLinkRow: document.querySelector("#invite-link-row"),
+  inviteLink: document.querySelector("#invite-link"),
+  inviteCopyLink: document.querySelector("#invite-copy-link"),
+  chatToggle: document.querySelector("#chat-toggle"),
+  chatPanel: document.querySelector("#chat-panel"),
+  chatClose: document.querySelector("#chat-close"),
+  chatMessages: document.querySelector("#chat-messages"),
+  chatForm: document.querySelector("#chat-form"),
+  chatMessage: document.querySelector("#chat-message"),
+  chatStatus: document.querySelector("#chat-status"),
+  aboutToggle: document.querySelector("#about-toggle"),
+  aboutDialog: document.querySelector("#about-dialog"),
+  aboutClose: document.querySelector("#about-close"),
   activityToggle: document.querySelector("#activity-toggle"),
   activityPanel: document.querySelector("#activity-panel"),
   memberList: document.querySelector("#member-list"),
@@ -83,7 +97,10 @@ const elements = {
   notificationsToggle: document.querySelector("#notifications-toggle"),
   notificationCount: document.querySelector("#notification-count"),
   notificationsPanel: document.querySelector("#notifications-panel"),
-  notificationList: document.querySelector("#notification-list")
+  notificationList: document.querySelector("#notification-list"),
+  taskDetailDialog: document.querySelector("#task-detail-dialog"),
+  taskDetailContent: document.querySelector("#task-detail-content"),
+  taskDetailClose: document.querySelector("#task-detail-close")
 };
 
 let authMode = "login";
@@ -105,8 +122,8 @@ async function request(url, options = {}) {
 
 function showMessage(message = "") { elements.message.textContent = message; }
 
-function showUndo(task) {
-  elements.message.innerHTML = `${escapeHtml(task.title)} deleted. <button class="text-button undo-button" type="button" data-task-id="${task.id}">Undo</button>`;
+function showUndo(task, projectID) {
+  elements.message.innerHTML = `${escapeHtml(task.title)} deleted. <button class="text-button undo-button" type="button" data-task-id="${task.id}" data-project-id="${projectID}">Undo</button>`;
 }
 
 function showAuthMode() {
@@ -125,7 +142,9 @@ function setAuthenticated(user) {
   state.csrfToken = user.csrf_token;
   elements.authPanel.hidden = true;
   elements.accountBar.hidden = false;
+  elements.projectLayout.hidden = false;
   elements.projectToolbar.hidden = false;
+  elements.chatToggle.hidden = false;
   elements.accountName.textContent = user.display_name;
   elements.stats.hidden = false;
   elements.workspace.hidden = false;
@@ -134,12 +153,16 @@ function setAuthenticated(user) {
 
 function setSignedOut() {
   state.user = null;
+  state.expandedTaskId = null;
+  state.editingId = null;
+  if (elements.taskDetailDialog.open) elements.taskDetailDialog.close();
   state.csrfToken = "";
   state.projectId = null;
   state.activeProject = null;
   state.tasks = [];
   state.members = [];
   state.commentsByTask = {};
+  state.chatMessages = [];
   state.notifications = [];
   state.unreadNotifications = 0;
   state.total = 0;
@@ -150,7 +173,11 @@ function setSignedOut() {
   elements.authPanel.hidden = false;
   elements.accountBar.hidden = true;
   elements.projectToolbar.hidden = true;
+  elements.projectLayout.hidden = true;
+  elements.chatToggle.hidden = true;
   elements.invitePanel.hidden = true;
+  elements.chatPanel.hidden = true;
+  elements.chatToggle.setAttribute("aria-expanded", "false");
   elements.activityPanel.hidden = true;
   elements.notificationsPanel.hidden = true;
   elements.notificationCount.textContent = "0";
@@ -167,8 +194,18 @@ function escapeHtml(value = "") {
   })[character]);
 }
 
-function currentProjectPath(suffix) {
-  return `/api/projects/${state.projectId}/${suffix}`;
+function projectPath(projectID, suffix) {
+  return `/api/projects/${projectID}/${suffix}`;
+}
+
+async function copyTextToClipboard(value) {
+  if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") return false;
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function dateTimeInputValue(value) {
@@ -187,86 +224,146 @@ function formatDate(value) {
   return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
 }
 
+function taskPermissions(task) {
+  const canWrite = state.activeProject?.role !== "viewer";
+  const isCreator = Number(task.created_by) === Number(state.user?.id);
+  const isAssignee = Number(task.assigned_to) === Number(state.user?.id);
+  return {
+    isCreator,
+    canEditDetails: canWrite && isCreator && task.status !== "done",
+    canChangeStatus: canWrite && task.status !== "done" && (isCreator || isAssignee)
+  };
+}
+
 function taskMarkup(task) {
-  const isEditing = state.editingId === task.id;
-  const canEdit = state.activeProject?.role !== "viewer";
-  const canReorder = canEdit && state.sort === "manual";
-  const tags = (task.tags || []).map(tag => `<span class="task-badge tag">${escapeHtml(tag)}</span>`).join("");
-  const due = task.due_at ? `<span>Due ${escapeHtml(formatDate(task.due_at))}</span>` : "";
-  const assignee = task.assigned_to ? `<span class="task-assignee">Assigned to ${escapeHtml(task.assignee_name || "project member")}</span>` : "";
-  const details = `
-    <div class="task-details">
-      <p class="task-title">${escapeHtml(task.title)}</p>
-      ${task.description ? `<p class="task-description">${escapeHtml(task.description)}</p>` : ""}
-      <div class="task-meta">
-        <span class="task-badge ${escapeHtml(task.priority)}">${escapeHtml(task.priority)}</span>
-        <span class="task-badge">${escapeHtml(task.status.replace("_", " "))}</span>
-        ${due}${tags}
-        ${assignee}
-      </div>
-    </div>`;
-  if (isEditing) {
-    return `
-      <article class="task-row editing ${task.completed ? "completed" : ""}" data-task-id="${task.id}">
-        <button class="check-button" data-action="toggle" data-id="${task.id}" aria-label="Toggle completion"></button>
-        <form class="edit-form" data-id="${task.id}">
-          <input class="edit-input" name="title" maxlength="200" value="${escapeHtml(task.title)}" aria-label="Task title" required>
-          <textarea name="description" maxlength="5000" aria-label="Description">${escapeHtml(task.description)}</textarea>
-          <select name="status" aria-label="Task status">
-            ${["todo", "in_progress", "done"].map(value => `<option value="${value}" ${task.status === value ? "selected" : ""}>${value.replace("_", " ")}</option>`).join("")}
-          </select>
-          <select name="priority" aria-label="Priority">
-            ${["low", "normal", "high", "urgent"].map(value => `<option value="${value}" ${task.priority === value ? "selected" : ""}>${value}</option>`).join("")}
-          </select>
-          <input name="due_at" type="datetime-local" value="${dateTimeInputValue(task.due_at)}" aria-label="Due date">
-          <input name="tags" maxlength="400" value="${escapeHtml((task.tags || []).join(", "))}" aria-label="Tags">
-          <label class="assignment-control">Assignee
-            <select name="assigned_to" aria-label="Task assignee">
-              <option value="">Unassigned</option>
-              ${state.members.map(member => `<option value="${member.user_id}" ${Number(task.assigned_to) === member.user_id ? "selected" : ""}>${escapeHtml(member.display_name)}</option>`).join("")}
-            </select>
-          </label>
-          <button class="save-button" type="submit">Save</button>
-          <button class="cancel-button" type="button" data-action="cancel-edit" data-id="${task.id}">Cancel</button>
-        </form>
-      </article>`;
-  }
+  const canWrite = state.activeProject?.role !== "viewer";
+  const { canChangeStatus } = taskPermissions(task);
+  const worker = task.status === "in_progress" && task.worker_name
+    ? `<span class="task-card-person">Working: ${escapeHtml(task.worker_name)}</span>` : "";
+  const completer = task.status === "done" && task.completer_name
+    ? `<span class="task-card-person">Completed: ${escapeHtml(task.completer_name)}</span>` : "";
+  const due = task.due_at
+    ? `<span class="task-due">${escapeHtml(new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(new Date(task.due_at)))}</span>` : "";
+  const canReorder = canWrite && state.sort === "manual";
   return `
-    <article class="task-row ${task.completed ? "completed" : ""}" data-task-id="${task.id}" ${canReorder ? 'draggable="true"' : ""}>
-      ${canEdit ? `<button class="check-button" data-action="toggle" data-id="${task.id}" aria-label="Mark ${escapeHtml(task.title)} ${task.completed ? "open" : "complete"}"></button>` : ""}
-      ${details}
-      <button class="comments-toggle" data-action="comments" data-id="${task.id}" type="button">${state.commentsByTask[task.id]?.length ? `Comments (${state.commentsByTask[task.id].length})` : "Comments"}</button>
-      ${canReorder ? `<button class="move-button" data-action="move-up" data-id="${task.id}" aria-label="Move task up" ${state.tasks[0]?.id === task.id ? "disabled" : ""}>↑</button>
-        <button class="move-button" data-action="move-down" data-id="${task.id}" aria-label="Move task down" ${state.tasks.at(-1)?.id === task.id ? "disabled" : ""}>↓</button>` : ""}
-      ${canEdit ? `<button class="edit-button" data-action="edit" data-id="${task.id}">Edit</button>
-        <button class="delete-button" data-action="delete" data-id="${task.id}">Delete</button>` : ""}
-      ${state.expandedTaskId === task.id ? `<section class="task-comments">
-        <div class="comment-list">${state.commentsByTask[task.id] === undefined ? `<p class="empty-state">Loading comments...</p>` :
-          (state.commentsByTask[task.id].map(comment => `<article class="comment-item"><strong>${escapeHtml(comment.author_name)}</strong><time>${escapeHtml(formatDate(comment.created_at))}</time><p>${escapeHtml(comment.body)}</p></article>`).join("") || `<p class="empty-state">No comments yet.</p>`)}</div>
-        <form class="comment-form" data-task-id="${task.id}">
-          <label class="sr-only" for="comment-${task.id}">Add a comment</label>
-          <textarea id="comment-${task.id}" name="body" maxlength="5000" placeholder="Add a comment..." required></textarea>
-          <button type="submit">Comment</button>
-        </form>
-      </section>` : ""}
+    <article class="task-card ${task.status === "done" ? "completed" : ""}" data-task-id="${task.id}" tabindex="0" role="group" aria-label="Task: ${escapeHtml(task.title)}. Press Enter to open details.">
+      <div class="task-card-topline">
+        <span class="task-badge ${escapeHtml(task.priority)}">${escapeHtml(task.priority)}</span>
+        ${!canChangeStatus
+          ? `<span class="task-status">${escapeHtml(task.status.replace("_", " "))}</span>`
+          : `<select class="card-status" data-action="status" data-id="${task.id}" aria-label="Move ${escapeHtml(task.title)}" title="Change task status">
+            ${[["todo", "To do"], ["in_progress", "In progress"], ["done", "Done"]].map(([value, label]) => `<option value="${value}" ${task.status === value ? "selected" : ""}>${label}</option>`).join("")}
+          </select>`}
+      </div>
+      <p class="task-title">${escapeHtml(task.title)}</p>
+      <div class="task-card-meta">${due}${task.assigned_to ? `<span>Assigned: ${escapeHtml(task.assignee_name || "Project member")}</span>` : `<span>Unassigned</span>`}${worker}${completer}</div>
+      ${canReorder ? `<div class="task-card-order">
+        <button class="move-button" data-action="move-up" data-id="${task.id}" aria-label="Move ${escapeHtml(task.title)} earlier" ${state.tasks[0]?.id === task.id ? "disabled" : ""}>↑</button>
+        <button class="move-button" data-action="move-down" data-id="${task.id}" aria-label="Move ${escapeHtml(task.title)} later" ${state.tasks.at(-1)?.id === task.id ? "disabled" : ""}>↓</button>
+      </div>` : ""}
     </article>`;
+}
+
+function taskDetailMarkup(task) {
+  const { isCreator, canEditDetails, canChangeStatus } = taskPermissions(task);
+  const canReopen = state.activeProject?.role === "owner" && task.status === "done";
+  const permissionNote = task.status === "done"
+    ? `Completed tasks are locked. ${canReopen ? "Reopen this task to edit it." : "Only the project owner can reopen this task."}`
+    : state.activeProject?.role === "viewer"
+      ? "Your project role is read-only."
+      : !isCreator
+        ? "Only the task creator can edit details or assignment. Assignees can update status."
+        : "";
+  const comments = state.commentsByTask[task.id];
+  const detail = (label, value) => `<div class="task-detail-field"><dt>${label}</dt><dd>${value || "—"}</dd></div>`;
+  const editForm = state.editingId === task.id && canEditDetails ? `
+    <form class="edit-form detail-edit-form" data-id="${task.id}">
+      <label>Title <input class="edit-input" name="title" maxlength="200" value="${escapeHtml(task.title)}" required></label>
+      <label>Description <textarea name="description" maxlength="5000">${escapeHtml(task.description)}</textarea></label>
+      <label>Status <select name="status">${[["todo", "To do"], ["in_progress", "In progress"], ["done", "Done"]].map(([value, label]) => `<option value="${value}" ${task.status === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+      <label>Priority <select name="priority">${["low", "normal", "high", "urgent"].map(value => `<option value="${value}" ${task.priority === value ? "selected" : ""}>${value}</option>`).join("")}</select></label>
+      <label>Due date (optional) <input name="due_at" type="datetime-local" value="${dateTimeInputValue(task.due_at)}"></label>
+      <label>Tags <input name="tags" maxlength="400" value="${escapeHtml((task.tags || []).join(", "))}"></label>
+      <label>Assignee <select name="assigned_to"><option value="">Unassigned</option>
+        ${state.members.map(member => `<option value="${member.user_id}" ${Number(task.assigned_to) === member.user_id ? "selected" : ""}>${escapeHtml(member.display_name)}</option>`).join("")}
+      </select></label>
+      <div class="task-detail-actions"><button class="save-button" type="submit">Save changes</button><button class="cancel-button" type="button" data-action="cancel-edit" data-id="${task.id}">Cancel</button></div>
+    </form>` : `
+    <div class="task-detail-description">${escapeHtml(task.description || "No description provided.")}</div>
+    <dl class="task-detail-grid">
+      ${detail("Priority", escapeHtml(task.priority))}
+      ${detail("Due date", task.due_at ? escapeHtml(formatDate(task.due_at)) : "No due date")}
+      ${detail("Created by", escapeHtml(task.creator_name))}
+      ${detail("Assigned to", escapeHtml(task.assigned_to ? task.assignee_name : "Unassigned"))}
+      ${detail("Working on it", escapeHtml(task.worker_name))}
+      ${detail("Completed by", escapeHtml(task.completer_name))}
+      ${detail("Completed at", task.completed_at ? escapeHtml(formatDate(task.completed_at)) : "")}
+      ${detail("Tags", escapeHtml((task.tags || []).join(", ")))}
+    </dl>
+    ${canChangeStatus && !isCreator ? `
+      <form class="status-only-form" data-id="${task.id}">
+        <label for="task-status-${task.id}">Update status</label>
+        <select id="task-status-${task.id}" name="status">
+          ${[["todo", "To do"], ["in_progress", "In progress"], ["done", "Done"]].map(([value, label]) => `<option value="${value}" ${task.status === value ? "selected" : ""}>${label}</option>`).join("")}
+        </select>
+        <button class="save-button" type="submit">Update status</button>
+      </form>` : ""}
+    <div class="task-detail-actions">
+      ${canEditDetails ? `<button class="edit-button" type="button" data-action="edit" data-id="${task.id}">Edit task</button>` : ""}
+      ${canReopen ? `<button class="reopen-button" type="button" data-action="reopen" data-id="${task.id}">Reopen task</button>` : ""}
+      ${canEditDetails ? `<button class="delete-button" type="button" data-action="delete" data-id="${task.id}">Delete task</button>` : ""}
+    </div>`;
+  return `<section class="task-detail" data-task-id="${task.id}">
+    <p class="eyebrow">${escapeHtml(task.status.replace("_", " "))} task</p>
+    <h2 id="task-detail-title">${escapeHtml(task.title)}</h2>
+    ${permissionNote ? `<p class="task-permission-note">${escapeHtml(permissionNote)}</p>` : ""}
+    ${editForm}
+    <section class="task-comments">
+      <h3>Comments</h3>
+      <div class="comment-list">${comments === undefined ? `<p class="empty-state">Loading comments...</p>` :
+        (comments.map(comment => `<article class="comment-item"><strong>${escapeHtml(comment.author_name)}</strong><time>${escapeHtml(formatDate(comment.created_at))}</time><p>${escapeHtml(comment.body)}</p></article>`).join("") || `<p class="empty-state">No comments yet.</p>`)}</div>
+      <form class="comment-form" data-task-id="${task.id}">
+        <label for="comment-${task.id}">Add a comment</label>
+        <textarea id="comment-${task.id}" name="body" maxlength="5000" placeholder="Add a comment..." required></textarea>
+        <button type="submit">Comment</button>
+      </form>
+    </section>
+  </section>`;
+}
+
+function renderTaskDetail() {
+  const task = state.tasks.find(item => item.id === state.expandedTaskId);
+  if (!task) {
+    if (elements.taskDetailDialog.open) elements.taskDetailDialog.close();
+    elements.taskDetailContent.replaceChildren();
+    return;
+  }
+  elements.taskDetailContent.innerHTML = taskDetailMarkup(task);
+  if (!elements.taskDetailDialog.open) elements.taskDetailDialog.showModal();
 }
 
 function render() {
   elements.total.textContent = state.total;
   elements.completed.textContent = state.completedCount;
   elements.remaining.textContent = state.remainingCount;
-  if (state.tasks.length === 0) {
-    elements.list.innerHTML = `<div class="empty-state">${state.total ? "No tasks match these filters." : "Your task list is clear. Add your first task above."}</div>`;
-  } else {
-    elements.list.innerHTML = state.tasks.map(taskMarkup).join("");
+  for (const column of elements.list.querySelectorAll(".board-column")) {
+    const status = column.dataset.status;
+    const tasks = state.tasks.filter(task => task.status === status);
+    column.querySelector(".column-count").textContent = String(tasks.length);
+    column.querySelector(".board-column-tasks").innerHTML = tasks.map(taskMarkup).join("") ||
+      `<p class="column-empty">${state.search || state.filter !== "all" ? "No matching tasks" : state.total ? "No tasks on this page" : status === "todo" ? "Nothing to do yet" : "No tasks here yet"}</p>`;
+  }
+  renderTaskDetail();
+  if (state.activeProject) {
+    document.querySelector("#project-title").textContent = state.activeProject.name;
+    document.querySelector("#project-description").textContent = `${state.activeProject.role === "owner" ? "Owner" : `Shared with you · ${state.activeProject.role}`}`;
   }
   const totalPages = Math.max(1, Math.ceil(state.total / state.pageSize));
   elements.paginationInfo.textContent = `${state.total} task${state.total === 1 ? "" : "s"} · Page ${state.page} of ${totalPages}`;
   elements.previousPage.disabled = state.page <= 1;
   elements.nextPage.disabled = state.page >= totalPages;
   if (state.editingId !== null) {
-    const input = elements.list.querySelector(".edit-input");
+    const input = elements.taskDetailContent.querySelector(".edit-input");
     if (input) {
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
@@ -276,14 +373,15 @@ function render() {
 
 async function loadTasks() {
   if (!state.projectId) return;
+  const projectID = state.projectId;
   const sequence = ++state.loadSequence;
   const params = new URLSearchParams({ page: String(state.page), page_size: String(state.pageSize), sort: state.sort });
   if (state.search) params.set("search", state.search);
   if (state.filter !== "all") params.set("status", state.filter);
   try {
     elements.list.setAttribute("aria-busy", "true");
-    const result = await request(`${currentProjectPath("tasks")}?${params}`);
-    if (sequence !== state.loadSequence) return;
+    const result = await request(`${projectPath(projectID, "tasks")}?${params}`);
+    if (sequence !== state.loadSequence || projectID !== state.projectId) return;
     state.tasks = result.items;
     state.total = result.total;
     state.completedCount = result.completed_count;
@@ -291,12 +389,13 @@ async function loadTasks() {
     state.inProgressCount = result.in_progress_count;
     render();
   } catch (error) {
-    if (sequence === state.loadSequence) {
-      elements.list.innerHTML = `<div class="empty-state">Could not load tasks.</div>`;
+    if (sequence === state.loadSequence && projectID === state.projectId) {
+      state.tasks = [];
+      render();
       showMessage(error.message);
     }
   } finally {
-    elements.list.setAttribute("aria-busy", "false");
+    if (sequence === state.loadSequence) elements.list.setAttribute("aria-busy", "false");
   }
 }
 
@@ -306,15 +405,19 @@ async function loadProjects() {
     if (!state.projects.length) throw new Error("No project is available for this account.");
     if (!state.projects.some(project => project.id === Number(state.projectId))) state.projectId = state.projects[0].id;
     state.activeProject = state.projects.find(project => project.id === Number(state.projectId));
-    elements.projectSelect.innerHTML = state.projects.map(project => {
-      return `<option value="${project.id}">${escapeHtml(project.name)}${project.role === "owner" ? "" : ` (${escapeHtml(project.role)})`}</option>`;
-    }).join("");
-    elements.projectSelect.value = String(state.projectId);
+    renderProjectOptions();
     applyProjectPermissions();
     await loadProjectContent();
   } catch (error) {
     showMessage(error.message);
   }
+}
+
+function renderProjectOptions() {
+  elements.projectSelect.innerHTML = state.projects.map(project =>
+    `<option value="${project.id}">${escapeHtml(project.name)}${project.role === "owner" ? "" : ` (${escapeHtml(project.role)})`}</option>`
+  ).join("");
+  elements.projectSelect.value = String(state.projectId);
 }
 
 function applyProjectPermissions() {
@@ -325,25 +428,73 @@ function applyProjectPermissions() {
   elements.importButton.hidden = !canEdit;
 }
 
+function resetProjectContent() {
+  state.loadSequence++;
+  state.page = 1;
+  state.tasks = [];
+  state.total = 0;
+  state.completedCount = 0;
+  state.remainingCount = 0;
+  state.inProgressCount = 0;
+  state.members = [];
+  state.commentsByTask = {};
+  state.chatMessages = [];
+  state.expandedTaskId = null;
+  state.editingId = null;
+  if (state.eventSource) state.eventSource.close();
+  state.eventSource = null;
+  elements.invitePanel.hidden = true;
+  elements.inviteResult.textContent = "";
+  elements.inviteLinkRow.hidden = true;
+  elements.inviteLink.value = "";
+  elements.chatMessages.replaceChildren();
+  elements.chatStatus.textContent = "";
+  document.querySelector("#project-collaborators").replaceChildren();
+  elements.memberList.textContent = "Loading project members…";
+  elements.activityList.textContent = "Loading activity…";
+  elements.list.setAttribute("aria-busy", "false");
+  render();
+}
+
 async function loadProjectContent() {
   if (!state.projectId) return;
-  state.page = 1;
-  state.commentsByTask = {};
-  state.expandedTaskId = null;
-  await Promise.all([loadTasks(), loadMembers(), loadActivity()]);
+  state.activeProject = state.projects.find(project => project.id === Number(state.projectId)) || state.activeProject;
+  if (!state.activeProject) {
+    resetProjectContent();
+    document.querySelector("#project-title").textContent = "Project unavailable";
+    document.querySelector("#project-description").textContent = "This project is no longer available to your account.";
+    showMessage("This project is no longer available.");
+    return;
+  }
+  applyProjectPermissions();
+  resetProjectContent();
+  await Promise.all([loadTasks(), loadMembers(), loadActivity(), loadChat()]);
   connectProjectEvents();
+}
+
+async function selectProject(projectID) {
+  state.projectId = Number(projectID);
+  state.activeProject = state.projects.find(project => project.id === state.projectId) || null;
+  elements.projectSelect.value = String(state.projectId);
+  if (state.activeProject) applyProjectPermissions();
+  await loadProjectContent();
 }
 
 async function loadMembers() {
   if (!state.projectId) return;
+  const projectID = state.projectId;
   try {
-    const members = await request(currentProjectPath("members"));
+    const members = await request(projectPath(projectID, "members"));
+    if (projectID !== state.projectId) return;
     state.members = members;
     elements.memberList.innerHTML = members.map(member => `
       <div class="member-item"><strong>${escapeHtml(member.display_name)}</strong>
         ${escapeHtml(member.email)} · ${escapeHtml(member.role)}
       </div>`).join("") || `<p class="empty-state">No project members.</p>`;
-  } catch (error) { elements.memberList.textContent = error.message; }
+    document.querySelector("#project-collaborators").innerHTML = members.slice(0, 5).map(member =>
+      `<span class="collaborator-avatar" title="${escapeHtml(member.display_name)}" aria-label="${escapeHtml(member.display_name)}">${escapeHtml(member.display_name.trim().charAt(0).toUpperCase())}</span>`
+    ).join("") + (members.length > 5 ? `<span class="collaborator-more">+${members.length - 5}</span>` : "");
+  } catch (error) { if (projectID === state.projectId) elements.memberList.textContent = error.message; }
 }
 
 async function loadNotifications() {
@@ -365,19 +516,52 @@ async function loadNotifications() {
 
 async function loadActivity() {
   if (!state.projectId || elements.activityPanel.hidden) return;
+  const projectID = state.projectId;
   try {
-    const entries = await request(currentProjectPath("activity?page=1&page_size=20"));
+    const entries = await request(`${projectPath(projectID, "activity")}?page=1&page_size=20`);
+    if (projectID !== state.projectId) return;
     elements.activityList.innerHTML = entries.map(event => `
       <div class="activity-item">${escapeHtml(event.action)} ${escapeHtml(event.entity_type)}
         <time>${escapeHtml(formatDate(event.created_at))}</time>
       </div>`).join("") || `<p class="empty-state">No activity yet.</p>`;
-  } catch (error) { elements.activityList.textContent = error.message; }
+  } catch (error) { if (projectID === state.projectId) elements.activityList.textContent = error.message; }
+}
+
+function renderChatMessages() {
+  const messages = state.chatMessages.slice().reverse();
+  elements.chatMessages.innerHTML = messages.map(message => `
+    <article class="chat-message">
+      <div class="chat-message-meta"><strong>${escapeHtml(message.author_name)}</strong><time>${escapeHtml(formatDate(message.created_at))}</time></div>
+      <p>${escapeHtml(message.body)}</p>
+    </article>`).join("") || `<p class="empty-state">No messages yet. Start the conversation.</p>`;
+  elements.chatMessages.scrollTop = elements.chatMessages.scrollHeight;
+}
+
+async function loadChat() {
+  if (!state.projectId) return;
+  const projectID = state.projectId;
+  try {
+    elements.chatMessages.setAttribute("aria-busy", "true");
+    const messages = await request(`${projectPath(projectID, "chat")}?page=1&page_size=100`);
+    if (projectID !== state.projectId) return;
+    state.chatMessages = messages;
+    elements.chatStatus.textContent = "";
+    renderChatMessages();
+  } catch (error) {
+    if (projectID === state.projectId) {
+      state.chatMessages = [];
+      renderChatMessages();
+      elements.chatStatus.textContent = error.message;
+    }
+  } finally {
+    if (projectID === state.projectId) elements.chatMessages.setAttribute("aria-busy", "false");
+  }
 }
 
 async function loadComments(taskID) {
   const projectID = state.projectId;
   try {
-    const comments = await request(`${currentProjectPath("tasks")}/${taskID}/comments`);
+    const comments = await request(`${projectPath(projectID, "tasks")}/${taskID}/comments`);
     if (state.projectId !== projectID) return;
     state.commentsByTask[taskID] = comments;
   } catch (error) {
@@ -391,8 +575,16 @@ async function loadComments(taskID) {
 function connectProjectEvents() {
   if (state.eventSource) state.eventSource.close();
   if (!state.projectId || !window.EventSource) return;
-  state.eventSource = new EventSource(currentProjectPath("events"));
-  state.eventSource.addEventListener("change", () => {
+  const projectID = state.projectId;
+  state.eventSource = new EventSource(projectPath(projectID, "events"));
+  state.eventSource.addEventListener("change", event => {
+    if (projectID !== state.projectId) return;
+    let update;
+    try { update = JSON.parse(event.data); } catch { return; }
+    if (update.entity_type === "chat_message") {
+      if (!elements.chatPanel.hidden) loadChat();
+      return;
+    }
     loadTasks();
     loadActivity();
     loadNotifications();
@@ -485,8 +677,7 @@ elements.notificationList.addEventListener("click", async event => {
   }
   const openProject = event.target.closest("[data-notification-project]");
   if (openProject) {
-    state.projectId = Number(openProject.dataset.notificationProject);
-    await loadProjects();
+    await selectProject(Number(openProject.dataset.notificationProject));
     elements.notificationsPanel.hidden = true;
   }
 });
@@ -494,9 +685,11 @@ elements.notificationList.addEventListener("click", async event => {
 elements.message.addEventListener("click", async event => {
   const button = event.target.closest(".undo-button");
   if (!button) return;
+  const projectID = Number(button.dataset.projectId);
   button.disabled = true;
   try {
-    await request(`${currentProjectPath("tasks")}/${Number(button.dataset.taskId)}/restore`, { method: "POST", body: "{}" });
+    await request(`${projectPath(projectID, "tasks")}/${Number(button.dataset.taskId)}/restore`, { method: "POST", body: "{}" });
+    if (state.projectId !== projectID) return;
     showMessage("Task restored.");
     await loadTasks();
   } catch (error) {
@@ -505,8 +698,62 @@ elements.message.addEventListener("click", async event => {
 });
 
 elements.projectSelect.addEventListener("change", async () => {
-  state.projectId = Number(elements.projectSelect.value);
-  await loadProjectContent();
+  await selectProject(Number(elements.projectSelect.value));
+});
+
+function setChatOpen(open, returnFocus = false) {
+  elements.chatPanel.hidden = !open;
+  elements.chatToggle.hidden = open || !state.user;
+  elements.chatToggle.setAttribute("aria-expanded", String(open));
+  if (open) {
+    loadChat();
+    elements.chatMessage.focus();
+  } else if (returnFocus && state.user) {
+    elements.chatToggle.focus();
+  }
+}
+
+elements.chatToggle.addEventListener("click", () => setChatOpen(true));
+elements.chatClose.addEventListener("click", () => setChatOpen(false, true));
+
+elements.aboutToggle.addEventListener("click", () => {
+  if (!elements.aboutDialog.open) elements.aboutDialog.showModal();
+  elements.aboutToggle.setAttribute("aria-expanded", "true");
+  elements.aboutClose.focus();
+});
+elements.aboutClose.addEventListener("click", () => elements.aboutDialog.close());
+elements.aboutDialog.addEventListener("close", () => {
+  elements.aboutToggle.setAttribute("aria-expanded", "false");
+  elements.aboutToggle.focus();
+});
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !elements.chatPanel.hidden) {
+    event.preventDefault();
+    setChatOpen(false, true);
+  }
+});
+
+elements.chatForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const projectID = state.projectId;
+  if (!projectID) return;
+  const button = elements.chatForm.querySelector("button");
+  button.disabled = true;
+  elements.chatStatus.textContent = "";
+  try {
+    await request(projectPath(projectID, "chat"), {
+      method: "POST",
+      body: JSON.stringify({ body: elements.chatMessage.value })
+    });
+    if (state.projectId !== projectID) return;
+    elements.chatForm.reset();
+    await loadChat();
+  } catch (error) {
+    if (state.projectId === projectID) elements.chatStatus.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 });
 
 elements.projectForm.addEventListener("submit", async event => {
@@ -517,31 +764,49 @@ elements.projectForm.addEventListener("submit", async event => {
     const project = await request("/api/projects", { method: "POST", body: JSON.stringify({
       name: elements.projectName.value.trim()
     }) });
-    state.projectId = project.id;
+    state.projects.push(project);
+    renderProjectOptions();
+    await selectProject(project.id);
     elements.projectForm.reset();
-    await loadProjects();
   } catch (error) { showMessage(error.message); }
   finally { button.disabled = false; }
 });
 
 elements.inviteToggle.addEventListener("click", () => {
   elements.invitePanel.hidden = !elements.invitePanel.hidden;
-  elements.inviteResult.textContent = "";
 });
 
 elements.inviteForm.addEventListener("submit", async event => {
   event.preventDefault();
+  const projectID = state.projectId;
+  elements.inviteResult.textContent = "";
+  elements.inviteLinkRow.hidden = true;
+  elements.inviteLink.value = "";
   try {
-    const invitation = await request(currentProjectPath("invitations"), {
+    const invitation = await request(projectPath(projectID, "invitations"), {
       method: "POST",
       body: JSON.stringify({ email: elements.inviteEmail.value.trim(), role: elements.inviteRole.value })
     });
+    if (state.projectId !== projectID) return;
     const inviteURL = new URL("/", window.location.origin);
     inviteURL.searchParams.set("invite", invitation.token);
-    elements.inviteResult.textContent = `Share this invite link with ${invitation.email}: ${inviteURL}`;
+    elements.inviteResult.textContent = `Invitation link created for ${invitation.email}. Copy it or select the link below.`;
+    elements.inviteLink.value = inviteURL.toString();
+    elements.inviteLinkRow.hidden = false;
     elements.inviteForm.reset();
     await loadMembers();
   } catch (error) { elements.inviteResult.textContent = error.message; }
+});
+
+elements.inviteCopyLink.addEventListener("click", async () => {
+  const copied = await copyTextToClipboard(elements.inviteLink.value);
+  if (copied) {
+    elements.inviteResult.textContent = "Invitation link copied.";
+    return;
+  }
+  elements.inviteResult.textContent = "Could not copy automatically. Select the invitation link above and copy it manually.";
+  elements.inviteLink.focus();
+  elements.inviteLink.select();
 });
 
 elements.activityToggle.addEventListener("click", async () => {
@@ -550,13 +815,14 @@ elements.activityToggle.addEventListener("click", async () => {
 });
 
 elements.exportButton.addEventListener("click", async () => {
+  const projectID = state.projectId;
   try {
-    const response = await fetch(currentProjectPath("export"), { credentials: "same-origin" });
+    const response = await fetch(projectPath(projectID, "export"), { credentials: "same-origin" });
     if (!response.ok) throw new Error(await response.text() || "Export failed.");
     const blob = await response.blob();
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
-    link.download = `taskmanager-project-${state.projectId}.json`;
+    link.download = `taskmanager-project-${projectID}.json`;
     link.click();
     URL.revokeObjectURL(link.href);
   } catch (error) { showMessage(error.message); }
@@ -566,10 +832,12 @@ elements.importButton.addEventListener("click", () => elements.importFile.click(
 elements.importFile.addEventListener("change", async () => {
   const file = elements.importFile.files[0];
   if (!file) return;
+  const projectID = state.projectId;
   try {
     const contents = JSON.parse(await file.text());
     const tasks = Array.isArray(contents) ? contents : contents.tasks;
-    const result = await request(currentProjectPath("import"), { method: "POST", body: JSON.stringify({ tasks }) });
+    const result = await request(projectPath(projectID, "import"), { method: "POST", body: JSON.stringify({ tasks }) });
+    if (state.projectId !== projectID) return;
     showMessage(`Imported ${result.imported} tasks.`);
     await loadTasks();
   } catch (error) { showMessage(error.message); }
@@ -578,6 +846,7 @@ elements.importFile.addEventListener("change", async () => {
 
 elements.form.addEventListener("submit", async event => {
   event.preventDefault();
+  const projectID = state.projectId;
   const title = elements.input.value.trim();
   if (!title) return;
   showMessage("");
@@ -585,7 +854,7 @@ elements.form.addEventListener("submit", async event => {
   submitButton.disabled = true;
   const dueAt = dateTimeFromInput(elements.due.value);
   try {
-    await request(currentProjectPath("tasks"), {
+    await request(projectPath(projectID, "tasks"), {
       method: "POST",
       body: JSON.stringify({
         title,
@@ -595,6 +864,7 @@ elements.form.addEventListener("submit", async event => {
         tags: elements.tags.value.split(",").map(tag => tag.trim()).filter(Boolean)
       })
     });
+    if (state.projectId !== projectID) return;
     elements.form.reset();
     elements.description.value = "";
     elements.priority.value = "normal";
@@ -606,7 +876,15 @@ elements.form.addEventListener("submit", async event => {
 
 elements.list.addEventListener("click", async event => {
   const button = event.target.closest("button[data-action]");
-  if (!button) return;
+  if (!button) {
+    const card = event.target.closest(".task-card[data-task-id]");
+    if (card && !event.target.closest("select, input, textarea, button, a, form")) {
+      state.expandedTaskId = Number(card.dataset.taskId);
+      renderTaskDetail();
+      await loadComments(state.expandedTaskId);
+    }
+    return;
+  }
   const taskID = Number(button.dataset.id);
   const task = state.tasks.find(item => item.id === taskID);
   if (button.dataset.action === "move-up" || button.dataset.action === "move-down") {
@@ -615,7 +893,7 @@ elements.list.addEventListener("click", async event => {
     const nextIndex = currentIndex + (button.dataset.action === "move-up" ? -1 : 1);
     if (currentIndex >= 0 && nextIndex >= 0 && nextIndex < ids.length) {
       [ids[currentIndex], ids[nextIndex]] = [ids[nextIndex], ids[currentIndex]];
-      await reorderTasks(ids);
+      await reorderTasks(ids, state.projectId);
     }
     return;
   }
@@ -629,100 +907,127 @@ elements.list.addEventListener("click", async event => {
     render();
     return;
   }
-  if (button.dataset.action === "comments") {
-    if (state.expandedTaskId === taskID) {
-      state.expandedTaskId = null;
-      render();
-    } else {
-      state.expandedTaskId = taskID;
-      render();
-      await loadComments(taskID);
-    }
-    return;
-  }
   if (!task) return;
+  const projectID = state.projectId;
   try {
-    if (button.dataset.action === "toggle") {
-      await request(`${currentProjectPath("tasks")}/${task.id}`, {
-        method: "PUT", body: JSON.stringify({ status: task.status === "done" ? "todo" : "done" })
-      });
-    }
     if (button.dataset.action === "delete") {
       if (!window.confirm(`Delete "${task.title}"?`)) return;
-      await request(`${currentProjectPath("tasks")}/${task.id}`, { method: "DELETE" });
+      await request(`${projectPath(projectID, "tasks")}/${task.id}`, { method: "DELETE" });
+      if (state.projectId !== projectID) return;
       if (state.editingId === task.id) state.editingId = null;
+      if (state.expandedTaskId === task.id) {
+        state.expandedTaskId = null;
+        renderTaskDetail();
+      }
       await loadTasks();
-      showUndo(task);
+      if (state.projectId === projectID) showUndo(task, projectID);
       return;
     }
     await loadTasks();
   } catch (error) { showMessage(error.message); }
 });
 
-async function reorderTasks(taskIDs) {
+elements.list.addEventListener("keydown", event => {
+  const card = event.target.closest(".task-card[data-task-id]");
+  if (!card || event.target !== card || !["Enter", " "].includes(event.key)) return;
+  event.preventDefault();
+  state.expandedTaskId = Number(card.dataset.taskId);
+  renderTaskDetail();
+  loadComments(state.expandedTaskId);
+});
+
+elements.taskDetailClose.addEventListener("click", () => {
+  elements.taskDetailDialog.close();
+});
+elements.taskDetailDialog.addEventListener("close", () => {
+  state.expandedTaskId = null;
+  state.editingId = null;
+  elements.taskDetailContent.replaceChildren();
+});
+
+elements.taskDetailDialog.addEventListener("click", async event => {
+  const button = event.target.closest("button[data-action]");
+  if (!button) return;
+  const taskID = Number(button.dataset.id);
+  const task = state.tasks.find(item => item.id === taskID);
+  if (!task) return;
+  if (button.dataset.action === "edit") {
+    state.editingId = taskID;
+    renderTaskDetail();
+    return;
+  }
+  if (button.dataset.action === "cancel-edit") {
+    state.editingId = null;
+    renderTaskDetail();
+    return;
+  }
+  const projectID = state.projectId;
   try {
-    await request(currentProjectPath("tasks/order"), { method: "POST", body: JSON.stringify({ task_ids: taskIDs }) });
-    await loadTasks();
+    if (button.dataset.action === "reopen") {
+      button.disabled = true;
+      await request(`${projectPath(projectID, "tasks")}/${taskID}/reopen`, { method: "POST", body: "{}" });
+      if (state.projectId !== projectID) return;
+      state.expandedTaskId = null;
+      elements.taskDetailDialog.close();
+      await loadTasks();
+      await loadActivity();
+      showMessage("Task reopened. It is editable again.");
+      return;
+    }
+    if (button.dataset.action === "delete") {
+      if (!window.confirm(`Delete "${task.title}"?`)) return;
+      await request(`${projectPath(projectID, "tasks")}/${taskID}`, { method: "DELETE" });
+      if (state.projectId !== projectID) return;
+      state.expandedTaskId = null;
+      state.editingId = null;
+      elements.taskDetailDialog.close();
+      await loadTasks();
+      showUndo(task, projectID);
+    }
   } catch (error) {
     showMessage(error.message);
-    await loadTasks();
+    button.disabled = false;
   }
-}
-
-elements.list.addEventListener("dragstart", event => {
-  const row = event.target.closest(".task-row[draggable='true']");
-  if (!row) return;
-  state.draggedTaskId = Number(row.dataset.taskId);
-  row.classList.add("dragging");
-  event.dataTransfer.effectAllowed = "move";
-  event.dataTransfer.setData("text/plain", String(state.draggedTaskId));
 });
 
-elements.list.addEventListener("dragover", event => {
-  const row = event.target.closest(".task-row[draggable='true']");
-  if (!row) return;
-  event.preventDefault();
-  row.classList.add("drop-target");
-});
-
-elements.list.addEventListener("dragleave", event => {
-  event.target.closest(".task-row")?.classList.remove("drop-target");
-});
-
-elements.list.addEventListener("drop", async event => {
-  const row = event.target.closest(".task-row[draggable='true']");
-  if (!row || state.draggedTaskId === null) return;
-  event.preventDefault();
-  const sourceIndex = state.tasks.findIndex(task => task.id === state.draggedTaskId);
-  const targetIndex = state.tasks.findIndex(task => task.id === Number(row.dataset.taskId));
-  if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex) return;
-  const ids = state.tasks.map(task => task.id);
-  const [moved] = ids.splice(sourceIndex, 1);
-  ids.splice(targetIndex - (sourceIndex < targetIndex ? 1 : 0), 0, moved);
-  state.draggedTaskId = null;
-  await reorderTasks(ids);
-});
-
-elements.list.addEventListener("dragend", event => {
-  event.target.closest(".task-row")?.classList.remove("dragging", "drop-target");
-  state.draggedTaskId = null;
-});
-
-elements.list.addEventListener("submit", async event => {
+elements.taskDetailDialog.addEventListener("submit", async event => {
+  const statusForm = event.target.closest(".status-only-form");
+  if (statusForm) {
+    event.preventDefault();
+    const projectID = state.projectId;
+    const taskID = Number(statusForm.dataset.id);
+    const submit = statusForm.querySelector("button[type='submit']");
+    submit.disabled = true;
+    try {
+      await request(`${projectPath(projectID, "tasks")}/${taskID}`, {
+        method: "PUT",
+        body: JSON.stringify({ status: statusForm.elements.status.value })
+      });
+      if (state.projectId === projectID) {
+        await loadTasks();
+        await loadActivity();
+      }
+    } catch (error) {
+      showMessage(error.message);
+    } finally { submit.disabled = false; }
+    return;
+  }
   const commentForm = event.target.closest(".comment-form");
   if (commentForm) {
     event.preventDefault();
+    const projectID = state.projectId;
     const taskID = Number(commentForm.dataset.taskId);
     const submit = commentForm.querySelector("button[type='submit']");
     submit.disabled = true;
     try {
-      await request(`${currentProjectPath("tasks")}/${taskID}/comments`, {
+      await request(`${projectPath(projectID, "tasks")}/${taskID}/comments`, {
         method: "POST",
         body: JSON.stringify({ body: commentForm.elements.body.value.trim() })
       });
+      if (state.projectId !== projectID) return;
       await loadComments(taskID);
       await loadNotifications();
-      commentForm.reset();
+      await loadActivity();
     } catch (error) { showMessage(error.message); }
     finally { submit.disabled = false; }
     return;
@@ -730,9 +1035,11 @@ elements.list.addEventListener("submit", async event => {
   const form = event.target.closest(".edit-form");
   if (!form) return;
   event.preventDefault();
+  const projectID = state.projectId;
+  const taskID = Number(form.dataset.id);
   const dueAt = dateTimeFromInput(form.elements.due_at.value);
   try {
-    await request(`${currentProjectPath("tasks")}/${Number(form.dataset.id)}`, {
+    await request(`${projectPath(projectID, "tasks")}/${taskID}`, {
       method: "PUT",
       body: JSON.stringify({
         title: form.elements.title.value.trim(),
@@ -744,6 +1051,87 @@ elements.list.addEventListener("submit", async event => {
         assigned_to: form.elements.assigned_to.value ? Number(form.elements.assigned_to.value) : null
       })
     });
+    if (state.projectId !== projectID) return;
+    state.editingId = null;
+    await loadTasks();
+    await loadNotifications();
+    await loadActivity();
+  } catch (error) { showMessage(error.message); }
+});
+
+async function reorderTasks(taskIDs, projectID) {
+  try {
+    await request(projectPath(projectID, "tasks/order"), { method: "POST", body: JSON.stringify({ task_ids: taskIDs }) });
+    if (state.projectId === projectID) await loadTasks();
+  } catch (error) {
+    if (state.projectId === projectID) showMessage(error.message);
+  }
+}
+
+elements.list.addEventListener("change", async event => {
+  const select = event.target.closest("select[data-action='status']");
+  if (!select) return;
+  const projectID = state.projectId;
+  const taskID = Number(select.dataset.id);
+  const task = state.tasks.find(item => item.id === taskID);
+  if (!task || select.value === task.status) return;
+  select.disabled = true;
+  try {
+    await request(`${projectPath(projectID, "tasks")}/${taskID}`, {
+      method: "PUT",
+      body: JSON.stringify({ status: select.value })
+    });
+    if (state.projectId === projectID) await loadTasks();
+  } catch (error) {
+    if (state.projectId === projectID) {
+      showMessage(error.message);
+      select.value = task.status;
+    }
+  } finally {
+    select.disabled = false;
+  }
+});
+
+elements.list.addEventListener("submit", async event => {
+  const commentForm = event.target.closest(".comment-form");
+  if (commentForm) {
+    event.preventDefault();
+    const projectID = state.projectId;
+    const taskID = Number(commentForm.dataset.taskId);
+    const submit = commentForm.querySelector("button[type='submit']");
+    submit.disabled = true;
+    try {
+      await request(`${projectPath(projectID, "tasks")}/${taskID}/comments`, {
+        method: "POST",
+        body: JSON.stringify({ body: commentForm.elements.body.value.trim() })
+      });
+      if (state.projectId !== projectID) return;
+      await loadComments(taskID);
+      await loadNotifications();
+      commentForm.reset();
+    } catch (error) { showMessage(error.message); }
+    finally { submit.disabled = false; }
+    return;
+  }
+  const form = event.target.closest(".edit-form");
+  if (!form) return;
+  event.preventDefault();
+  const projectID = state.projectId;
+  const dueAt = dateTimeFromInput(form.elements.due_at.value);
+  try {
+    await request(`${projectPath(projectID, "tasks")}/${Number(form.dataset.id)}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        title: form.elements.title.value.trim(),
+        description: form.elements.description.value.trim(),
+        status: form.elements.status.value,
+        priority: form.elements.priority.value,
+        due_at: dueAt,
+        tags: form.elements.tags.value.split(",").map(tag => tag.trim()).filter(Boolean),
+        assigned_to: form.elements.assigned_to.value ? Number(form.elements.assigned_to.value) : null
+      })
+    });
+    if (state.projectId !== projectID) return;
     state.editingId = null;
     await loadTasks();
     await loadNotifications();

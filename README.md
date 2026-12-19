@@ -7,11 +7,11 @@ A full-stack task manager served by Go, backed by PostgreSQL, and presented as a
 - Email/password accounts with bcrypt password hashes, HTTP-only SameSite cookies, CSRF protection, session expiry, and authentication throttling.
 - Private-by-default personal workspaces and shared projects with owner, editor, and viewer roles. Invite links are single-use, expire after seven days, and are bound to the invited email.
 - Task descriptions, workflow status, priority, due date, and tags; pagination, full-text search, status filters, and sorting.
-- Assign tasks to existing project members or leave them unassigned; discuss work with timestamped comments.
+- Assign tasks to existing project members or leave them unassigned; discuss work with timestamped comments and project-scoped chat.
 - Persistent in-app notifications for assignments and comments, with unread counts and read controls.
 - Soft deletion with undo, project activity history, and real-time updates over Server-Sent Events.
 - JSON project export and validated, transactional JSON import.
-- Responsive vanilla HTML/CSS/JavaScript UI with project switching, invitation management, activity, search, pagination, and task editing.
+- Responsive vanilla HTML/CSS/JavaScript UI with project switching, invitation management and copyable invite links, activity, chat, search, pagination, and task editing.
 - Versioned, checksum-verified database migrations; JSON API errors; readiness/health endpoints; structured request logs; basic Prometheus metrics; optional OpenTelemetry OTLP/HTTP tracing; graceful shutdown.
 
 ## Run with Docker Compose
@@ -65,7 +65,9 @@ All `/api/*` routes require a valid session cookie except account registration a
 | `POST` | `/api/invitations/:token/accept` | Accept an invite |
 | `GET`, `POST` | `/api/projects/:id/tasks` | List or create tasks |
 | `PUT`, `DELETE` | `/api/projects/:id/tasks/:taskID` | Update or soft-delete a task |
+| `POST` | `/api/projects/:id/tasks/:taskID/reopen` | Reopen a completed task (project owner only) |
 | `GET`, `POST` | `/api/projects/:id/tasks/:taskID/comments` | List or add task comments |
+| `GET`, `POST` | `/api/projects/:id/chat` | Read paginated project chat history or send a message |
 | `POST` | `/api/projects/:id/tasks/:taskID/restore` | Restore a recently deleted task |
 | `GET` | `/api/notifications` | List recent notifications and return the unread count |
 | `POST` | `/api/notifications/:notificationID/read` | Mark one of your notifications as read |
@@ -73,9 +75,13 @@ All `/api/*` routes require a valid session cookie except account registration a
 | `GET` | `/api/projects/:id/events` | Subscribe to real-time updates |
 | `GET`, `POST` | `/api/projects/:id/export`, `/import` | Export or import project JSON |
 
-Task listing supports `search`, `status=todo|in_progress|done`, `sort=manual|oldest|newest|title|priority|due`, `page`, and `page_size` (maximum 100). Manual order supports drag/drop and keyboard-accessible move buttons. Invitations are returned as links because no email-delivery provider is configured.
+Task listing supports `search`, `status=todo|in_progress|done`, `sort=manual|oldest|newest|title|priority|due`, `page`, and `page_size` (maximum 100). The board provides keyboard-accessible buttons for adjusting manual task order. Invitations are returned as links because no email-delivery provider is configured.
 
 Tasks may be created with `assigned_to` or updated with `assigned_to` set to a project member's user ID; send `null` to unassign. The server rejects assignments to non-members, and assignment notifications are sent only to the assignee (not when users assign a task to themselves). Comments use a JSON body such as `{"body":"Looks good"}`; each comment includes its author and creation timestamp. New-comment notifications go to other project members, never to the comment author. Notification list and read APIs expose only notifications belonging to the signed-in user and projects they can still access. Project viewers can read and comment, while task assignment remains an editor/owner action.
+
+Project chat is available only to current project members, including viewers, and retains message history per project. Messages are limited to 2,000 characters; history supports `page` and `page_size` (maximum 100), ordered newest first by the API. New chat messages use the project's live event stream. Invite links remain visible and selectable after creation, with a Copy link action and a manual-copy fallback if browser clipboard access is unavailable.
+
+Priority and due date are optional task details. Task records attribute their creator, assignee, active worker, and completer when those identities are available; moving a task into In Progress records the acting member, and marking it Done records the actor and completion time. Completed tasks reject field and status updates. Only the project owner can reopen one, which clears its current completion attribution and records a `reopened` activity event. Board cards stay compact; selecting a card opens its full details and comments.
 
 ## Test and validate
 

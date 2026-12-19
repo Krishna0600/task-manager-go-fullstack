@@ -118,8 +118,12 @@ func apiHandler(w http.ResponseWriter, r *http.Request) {
 		taskByIDHandler(w, r)
 	case len(parts) == 5 && parts[2] == "tasks" && parts[4] == "restore":
 		restoreProjectTaskHandler(w, r, user, projectID, role, parts[3])
+	case len(parts) == 5 && parts[2] == "tasks" && parts[4] == "reopen":
+		reopenProjectTaskHandler(w, r, user, projectID, role, parts[3])
 	case len(parts) == 3 && parts[2] == "members":
 		projectMembersHandler(w, r, projectID)
+	case len(parts) == 3 && parts[2] == "chat":
+		projectChatHandler(w, r, user, projectID)
 	case len(parts) == 4 && parts[2] == "members":
 		removeProjectMemberHandler(w, r, user, projectID, role, parts[3])
 	case len(parts) == 3 && parts[2] == "invitations":
@@ -137,6 +141,70 @@ func apiHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func reopenProjectTaskHandler(w http.ResponseWriter, r *http.Request, user authenticatedUser, projectID int64, role, taskIDText string) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if role != "owner" {
+		writeError(w, http.StatusForbidden, "only the project owner can reopen completed tasks")
+		return
+	}
+	taskID, err := strconv.ParseInt(taskIDText, 10, 64)
+	if err != nil || taskID < 1 {
+		writeError(w, http.StatusBadRequest, "invalid task ID")
+		return
+	}
+	tx, err := database.Begin(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to reopen task")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	var status string
+	err = tx.QueryRow(r.Context(), `
+		SELECT status FROM tasks
+		WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL
+		FOR UPDATE`, taskID, projectID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "task not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load task")
+		return
+	}
+	if status != "done" {
+		writeError(w, http.StatusConflict, "only completed tasks can be reopened")
+		return
+	}
+	if _, err := tx.Exec(r.Context(), `
+		UPDATE tasks
+		SET status = 'todo', completed = FALSE, completed_by = NULL, completed_at = NULL,
+		    worker_id = NULL, updated_at = NOW()
+		WHERE id = $1 AND project_id = $2`, taskID, projectID); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to reopen task")
+		return
+	}
+	details, _ := json.Marshal(map[string]string{"previous_status": "done", "status": "todo"})
+	if _, err := tx.Exec(r.Context(), `
+		INSERT INTO audit_events (project_id, actor_id, entity_type, entity_id, action, details)
+		VALUES ($1, $2, 'task', $3, 'reopened', $4)`, projectID, user.ID, taskID, details); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to record task reopening")
+		return
+	}
+	event, _ := json.Marshal(projectEvent{ProjectID: projectID, EntityType: "task", EntityID: taskID, Action: "reopened"})
+	if _, err := tx.Exec(r.Context(), "SELECT pg_notify($1, $2)", projectEventChannel, string(event)); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to publish task update")
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to reopen task")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "todo"})
+}
+
 func restoreProjectTaskHandler(w http.ResponseWriter, r *http.Request, user authenticatedUser, projectID int64, role, taskIDText string) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -151,19 +219,47 @@ func restoreProjectTaskHandler(w http.ResponseWriter, r *http.Request, user auth
 		writeError(w, http.StatusBadRequest, "invalid task ID")
 		return
 	}
+	tx, err := database.Begin(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to restore task")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	var taskCreator *int64
+	var deletedAt *time.Time
+	err = tx.QueryRow(r.Context(), `
+		SELECT created_by, deleted_at FROM tasks
+		WHERE id = $1 AND project_id = $2
+		FOR UPDATE`, taskID, projectID).Scan(&taskCreator, &deletedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "deleted task not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load task")
+		return
+	}
+	if taskCreator == nil || *taskCreator != user.ID {
+		writeError(w, http.StatusForbidden, "only the task creator can restore this task")
+		return
+	}
+	if deletedAt == nil {
+		writeError(w, http.StatusNotFound, "deleted task not found")
+		return
+	}
 	var task Task
-	err = database.QueryRow(r.Context(), `
+	err = tx.QueryRow(r.Context(), `
 		UPDATE tasks
 		SET deleted_at = NULL, updated_at = NOW()
 		WHERE id = $1 AND project_id = $2 AND deleted_at IS NOT NULL
 		RETURNING id, title, description, status, priority, due_at, tags, completed, position, created_at, updated_at, assigned_to`,
 		taskID, projectID,
 	).Scan(&task.ID, &task.Title, &task.Description, &task.Status, &task.Priority, &task.DueAt, &task.Tags, &task.Completed, &task.Position, &task.CreatedAt, &task.UpdatedAt, &task.AssignedTo)
-	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "deleted task not found")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to restore task")
 		return
 	}
-	if err != nil {
+	if err := tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to restore task")
 		return
 	}
@@ -655,11 +751,22 @@ func importProjectHandler(w http.ResponseWriter, r *http.Request, user authentic
 	defer tx.Rollback(r.Context())
 	for _, task := range normalized {
 		var taskID int64
+		var workerID, completedBy *int64
+		var completedAt *time.Time
+		if task.status == "in_progress" {
+			workerID = &user.ID
+		}
+		if task.status == "done" {
+			completedBy = &user.ID
+			now := time.Now().UTC()
+			completedAt = &now
+		}
 		if err := tx.QueryRow(r.Context(), `
-			INSERT INTO tasks (title, description, status, priority, due_at, tags, completed, project_id, created_by, assigned_to)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			INSERT INTO tasks (title, description, status, priority, due_at, tags, completed, project_id, created_by, assigned_to, worker_id, completed_by, completed_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 			RETURNING id`,
-			task.title, task.description, task.status, task.priority, task.dueAt, task.tags, task.status == "done", projectID, user.ID, task.assignedTo,
+			task.title, task.description, task.status, task.priority, task.dueAt, task.tags, task.status == "done",
+			projectID, user.ID, task.assignedTo, workerID, completedBy, completedAt,
 		).Scan(&taskID); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to import tasks")
 			return
