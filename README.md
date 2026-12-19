@@ -1,63 +1,97 @@
 # TaskManager
 
-A small full-stack task manager: a responsive browser dashboard served by Go, backed by a PostgreSQL REST API. It supports creating, listing, completing, filtering, and deleting tasks.
+A full-stack task manager served by Go, backed by PostgreSQL, and presented as a responsive browser app. It includes account sessions, private and shared projects, task workflows, activity history, live updates, and project backup/import.
 
-## Requirements
+## Features
 
-- Go 1.25+
-- PostgreSQL 16+, or Docker Desktop with Compose
+- Email/password accounts with bcrypt password hashes, HTTP-only SameSite cookies, CSRF protection, session expiry, and authentication throttling.
+- Private-by-default personal workspaces and shared projects with owner, editor, and viewer roles. Invite links are single-use, expire after seven days, and are bound to the invited email.
+- Task descriptions, workflow status, priority, due date, and tags; pagination, full-text search, status filters, and sorting.
+- Assign tasks to existing project members or leave them unassigned; discuss work with timestamped comments.
+- Persistent in-app notifications for assignments and comments, with unread counts and read controls.
+- Soft deletion with undo, project activity history, and real-time updates over Server-Sent Events.
+- JSON project export and validated, transactional JSON import.
+- Responsive vanilla HTML/CSS/JavaScript UI with project switching, invitation management, activity, search, pagination, and task editing.
+- Versioned, checksum-verified database migrations; JSON API errors; readiness/health endpoints; structured request logs; basic Prometheus metrics; optional OpenTelemetry OTLP/HTTP tracing; graceful shutdown.
 
-## Run locally with Docker PostgreSQL
+## Run with Docker Compose
 
-Start the database:
+Requires Docker Desktop with Compose. Copy `.env.example` to `.env`, set `POSTGRES_PASSWORD` to a strong, URL-safe value, then start the app and database. The example value is a placeholder, not a usable credential:
 
 ```powershell
-docker-compose up -d
+Copy-Item .env.example .env
+# Edit .env and replace the POSTGRES_PASSWORD placeholder with a strong, URL-safe value.
+docker compose up --build -d
 ```
 
-The schema is mounted into PostgreSQL's initialization directory, so a new database volume is initialized automatically. For an existing volume, apply it manually if needed:
+Open `http://localhost:8080` and create an account. Compose publishes PostgreSQL on port `5433` by default, so it can coexist with a local PostgreSQL service. The Go service runs migrations on startup; existing task records are retained, but records without a project owner remain inaccessible until explicitly assigned.
+
+To follow application logs or stop the stack:
 
 ```powershell
-Get-Content schema.sql | docker exec -i taskmanager-db psql -U taskmanager -d taskmanager
+docker compose logs -f app
+docker compose down
 ```
 
-Run the API:
+`docker compose down` preserves the database volume. To permanently remove database data, remove the named volume only after making a backup.
+
+## Run the Go server locally
+
+Start PostgreSQL, set its connection URL, then run. `DATABASE_URL` is required; the server does not supply a development database credential when it is missing:
 
 ```powershell
+$env:DATABASE_URL = "postgres://taskmanager:your-password@localhost:5433/taskmanager?sslmode=disable"
 go run .
 ```
 
-Open the dashboard at `http://localhost:8080`. The API is available from the same origin. Set `PORT` to use another port and `DATABASE_URL` to connect to a non-local PostgreSQL instance.
+Set `PORT` to change the server port. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to an OTLP/HTTP collector URL to enable trace export. For HTTPS deployments, set `APP_ENV=production`; session cookies are forced secure in production even if `COOKIE_SECURE=false` is also present. In local development, Compose explicitly uses `APP_ENV=development` and `COOKIE_SECURE=false` for its HTTP endpoint. Do not expose database credentials or disable TLS for a remote production database.
 
-## Endpoints
+## API
 
-- `GET /health` — API health response
-- `GET /tasks` — list tasks; supports `?search=learn&sort=newest|oldest|title`
-- `POST /tasks` — create a task: `{"title":"Learn Go"}`
-- `PUT /tasks/:id` — edit title and/or set completion: `{"title":"Learn Go"}` or `{"completed":true}`
-- `DELETE /tasks/:id` — delete a task
+All `/api/*` routes require a valid session cookie except account registration and sign-in. Mutating authenticated requests also require the `X-CSRF-Token` returned by registration, sign-in, and `GET /api/auth/me`.
 
-Example PowerShell requests:
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/health` | Liveness |
+| `GET` | `/readyz` | Database readiness |
+| `GET` | `/metrics` | Basic Prometheus counters |
+| `POST` | `/api/auth/register` | Create account and personal project |
+| `POST` | `/api/auth/login` | Sign in |
+| `GET` | `/api/auth/me` | Current account and CSRF token |
+| `POST` | `/api/auth/logout` | Revoke current session |
+| `GET`, `POST` | `/api/projects` | List or create personal projects |
+| `GET` | `/api/projects/:id/members` | List project members |
+| `POST` | `/api/projects/:id/invitations` | Create an email-bound invite link |
+| `POST` | `/api/invitations/:token/accept` | Accept an invite |
+| `GET`, `POST` | `/api/projects/:id/tasks` | List or create tasks |
+| `PUT`, `DELETE` | `/api/projects/:id/tasks/:taskID` | Update or soft-delete a task |
+| `GET`, `POST` | `/api/projects/:id/tasks/:taskID/comments` | List or add task comments |
+| `POST` | `/api/projects/:id/tasks/:taskID/restore` | Restore a recently deleted task |
+| `GET` | `/api/notifications` | List recent notifications and return the unread count |
+| `POST` | `/api/notifications/:notificationID/read` | Mark one of your notifications as read |
+| `GET` | `/api/projects/:id/activity` | Read project audit history |
+| `GET` | `/api/projects/:id/events` | Subscribe to real-time updates |
+| `GET`, `POST` | `/api/projects/:id/export`, `/import` | Export or import project JSON |
+
+Task listing supports `search`, `status=todo|in_progress|done`, `sort=manual|oldest|newest|title|priority|due`, `page`, and `page_size` (maximum 100). Manual order supports drag/drop and keyboard-accessible move buttons. Invitations are returned as links because no email-delivery provider is configured.
+
+Tasks may be created with `assigned_to` or updated with `assigned_to` set to a project member's user ID; send `null` to unassign. The server rejects assignments to non-members, and assignment notifications are sent only to the assignee (not when users assign a task to themselves). Comments use a JSON body such as `{"body":"Looks good"}`; each comment includes its author and creation timestamp. New-comment notifications go to other project members, never to the comment author. Notification list and read APIs expose only notifications belonging to the signed-in user and projects they can still access. Project viewers can read and comment, while task assignment remains an editor/owner action.
+
+## Test and validate
 
 ```powershell
-Invoke-RestMethod http://localhost:8080/health
-Invoke-RestMethod http://localhost:8080/tasks
-Invoke-RestMethod -Method Post -Uri http://localhost:8080/tasks -ContentType 'application/json' -Body '{"title":"Learn Go"}'
-Invoke-RestMethod -Method Put -Uri http://localhost:8080/tasks/1 -ContentType 'application/json' -Body '{"completed":true}'
-Invoke-RestMethod -Method Delete -Uri http://localhost:8080/tasks/1
-```
-
-## Test
-
-With PostgreSQL available, run:
-
-```powershell
-go test ./...
+go test -count=1 ./...
 go vet ./...
+go build -o NUL .
+node --check frontend/app.js
 ```
 
-Database integration tests reset the `tasks` table before each test. If PostgreSQL is unavailable, those tests are skipped while the health test still runs.
+Database-backed tests create and drop a uniquely named temporary PostgreSQL schema per test; they do not truncate or alter the configured database's tables. Tests skip database cases only when PostgreSQL cannot be reached. CI runs these checks against a disposable PostgreSQL service.
 
-## Deployment notes
+## Production notes
 
-Deploy the Go service to a platform that supports Go and provide a managed PostgreSQL connection string through `DATABASE_URL`. Set `PORT` from the platform environment when required. Before public deployment, add authentication, request logging, migrations, CORS policy, and a production frontend.
+- Use a managed PostgreSQL instance with TLS, automated backups, and monitoring. Migration files are immutable after application; add a new numbered migration for schema changes.
+- Terminate HTTPS at a trusted proxy and enable secure cookies. Keep passwords, database URLs, and signing/session data out of source control.
+- Invitation links must be delivered to the intended user through a trusted channel. The app does not send email.
+- Request counters and login throttling are process-local. For multi-replica deployments, use a shared rate-limit store and an external metrics backend. PostgreSQL notifications are used to propagate project events between app instances.
+- Password recovery, email verification, OAuth, and external email notification delivery are not included. In-app notifications are stored in PostgreSQL.

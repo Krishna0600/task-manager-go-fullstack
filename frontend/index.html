@@ -17,19 +17,87 @@
       <div class="health-pill" id="health-pill"><span class="status-dot"></span><span id="health-text">Checking API</span></div>
     </section>
 
-    <section class="stats-grid" aria-label="Task statistics">
+    <section class="auth-panel" id="auth-panel" hidden>
+      <p class="eyebrow">YOUR ACCOUNT</p>
+      <h2 id="auth-title">Sign in</h2>
+      <p class="auth-copy" id="auth-copy">Sign in to see and manage your tasks.</p>
+      <form id="auth-form" class="auth-form">
+        <label for="auth-email">Email</label>
+        <input id="auth-email" name="email" type="email" maxlength="254" autocomplete="email" required>
+        <label for="auth-password">Password</label>
+        <input id="auth-password" name="password" type="password" minlength="12" maxlength="72" autocomplete="current-password" required>
+        <div id="auth-name-field" hidden>
+          <label for="auth-name">Display name</label>
+          <input id="auth-name" name="display_name" maxlength="80" autocomplete="name">
+        </div>
+        <button id="auth-submit" type="submit">Sign in</button>
+      </form>
+      <p id="auth-message" class="form-message" role="status"></p>
+      <button id="auth-mode-toggle" class="text-button" type="button">Create an account</button>
+    </section>
+
+    <section class="account-bar" id="account-bar" hidden>
+      <span>Signed in as <strong id="account-name"></strong></span>
+      <button id="theme-toggle" class="text-button" type="button" aria-label="Toggle dark mode">Dark mode</button>
+      <button id="notifications-toggle" class="text-button" type="button">Notifications <span id="notification-count" class="notification-count">0</span></button>
+      <button id="logout-button" class="text-button" type="button">Sign out</button>
+    </section>
+
+    <section class="collaboration-panel notifications-panel" id="notifications-panel" hidden>
+      <h2>Notifications</h2>
+      <div id="notification-list"></div>
+    </section>
+
+    <section class="project-toolbar" id="project-toolbar" hidden>
+      <label>Project
+        <select id="project-select" aria-label="Select project"></select>
+      </label>
+      <form id="project-form">
+        <label class="sr-only" for="project-name">New project name</label>
+        <input id="project-name" name="name" maxlength="100" placeholder="New project name" required>
+        <button type="submit">Create project</button>
+      </form>
+      <button id="invite-toggle" class="secondary-button" type="button">Invite</button>
+      <button id="activity-toggle" class="secondary-button" type="button">Activity</button>
+      <button id="export-button" class="secondary-button" type="button">Export</button>
+      <button id="import-button" class="secondary-button" type="button">Import</button>
+      <input id="import-file" type="file" accept="application/json,.json" hidden>
+    </section>
+
+    <section class="collaboration-panel" id="invite-panel" hidden>
+      <h2>Share this project</h2>
+      <form id="invite-form" class="invite-form">
+        <label>Email <input id="invite-email" name="email" type="email" required></label>
+        <label>Access
+          <select id="invite-role"><option value="editor">Can edit</option><option value="viewer">View only</option></select>
+        </label>
+        <button type="submit">Create invite link</button>
+      </form>
+      <p id="invite-result" class="form-message" role="status"></p>
+    </section>
+
+    <section class="collaboration-panel" id="activity-panel" hidden>
+      <div class="section-heading"><h2>Project members</h2><h2>Recent activity</h2></div>
+      <div class="collaboration-columns">
+        <div id="member-list"></div>
+        <div id="activity-list"></div>
+      </div>
+    </section>
+
+    <section class="stats-grid" aria-label="Task statistics" hidden>
       <article class="stat-card"><span>Total tasks</span><strong id="total-count">0</strong></article>
       <article class="stat-card"><span>Completed</span><strong id="completed-count">0</strong></article>
       <article class="stat-card accent"><span>Remaining</span><strong id="remaining-count">0</strong></article>
     </section>
 
-    <section class="workspace">
+    <section class="workspace" hidden>
       <div class="section-heading">
         <div><p class="eyebrow">YOUR WORK</p><h2>Task list</h2></div>
         <div class="filters" role="group" aria-label="Filter tasks">
           <button class="filter active" data-filter="all">All</button>
-          <button class="filter" data-filter="open">Open</button>
-          <button class="filter" data-filter="completed">Completed</button>
+          <button class="filter" data-filter="todo">To do</button>
+          <button class="filter" data-filter="in_progress">In progress</button>
+          <button class="filter" data-filter="done">Done</button>
         </div>
       </div>
 
@@ -42,8 +110,11 @@
           <span>Sort</span>
           <select id="task-sort">
             <option value="oldest">Oldest</option>
+            <option value="manual">Custom order</option>
             <option value="newest">Newest</option>
             <option value="title">Title A-Z</option>
+            <option value="priority">Priority</option>
+            <option value="due">Due date</option>
           </select>
         </label>
       </div>
@@ -53,10 +124,25 @@
         <input id="task-title" name="title" type="text" maxlength="200" placeholder="What needs to get done?" autocomplete="off" required>
         <button type="submit">Add task <span aria-hidden="true">↗</span></button>
       </form>
+      <details class="task-options">
+        <summary>More task details</summary>
+        <div class="task-option-grid">
+          <label>Description <textarea id="task-description" maxlength="5000" rows="2"></textarea></label>
+          <label>Priority
+            <select id="task-priority"><option value="normal">Normal</option><option value="low">Low</option><option value="high">High</option><option value="urgent">Urgent</option></select>
+          </label>
+          <label>Due date <input id="task-due" type="datetime-local"></label>
+          <label>Tags <input id="task-tags" maxlength="400" placeholder="work, personal"></label>
+        </div>
+      </details>
       <p id="form-message" class="form-message" role="status"></p>
 
       <div id="task-list" class="task-list" aria-live="polite">
         <div class="loading-state">Loading your tasks...</div>
+      </div>
+      <div class="pagination">
+        <span id="pagination-info"></span>
+        <div><button id="previous-page" class="secondary-button" type="button">Previous</button><button id="next-page" class="secondary-button" type="button">Next</button></div>
       </div>
     </section>
   </main>

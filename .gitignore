@@ -1,1 +1,5 @@
 .manus/
+.env
+/taskmanager
+/taskmanager.exe
+/coverage.out
